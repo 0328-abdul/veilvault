@@ -1,3 +1,5 @@
+enum VaultFileCategory { image, video, document, audio, other }
+
 class VaultFile {
   final int? id;
   final String originalName;
@@ -8,6 +10,7 @@ class VaultFile {
   final bool isSyncedToCloud;
   final bool isDeleted;
   final DateTime? deletedAt;
+  final int? folderId;
 
   VaultFile({
     this.id,
@@ -19,7 +22,26 @@ class VaultFile {
     this.isSyncedToCloud = false,
     this.isDeleted = false,
     this.deletedAt,
+    this.folderId,
   });
+
+  VaultFileCategory get category {
+    final parts = originalName.split('.');
+    if (parts.length < 2) return isVideo ? VaultFileCategory.video : VaultFileCategory.other;
+    final ext = parts.last.toLowerCase();
+
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'svg'].contains(ext)) {
+      return VaultFileCategory.image;
+    } else if (['mp4', 'mov', 'avi', 'mkv', 'flv', 'wmv', '3gp', 'webm'].contains(ext) || isVideo) {
+      return VaultFileCategory.video;
+    } else if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'pages', 'numbers', 'json'].contains(ext)) {
+      return VaultFileCategory.document;
+    } else if (['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac', 'amr'].contains(ext)) {
+      return VaultFileCategory.audio;
+    } else {
+      return VaultFileCategory.other;
+    }
+  }
 
   VaultFile copyWith({
     int? id,
@@ -31,6 +53,7 @@ class VaultFile {
     bool? isSyncedToCloud,
     bool? isDeleted,
     DateTime? deletedAt,
+    int? folderId,
   }) {
     return VaultFile(
       id: id ?? this.id,
@@ -42,6 +65,7 @@ class VaultFile {
       isSyncedToCloud: isSyncedToCloud ?? this.isSyncedToCloud,
       isDeleted: isDeleted ?? this.isDeleted,
       deletedAt: deletedAt ?? this.deletedAt,
+      folderId: folderId ?? this.folderId,
     );
   }
 
@@ -56,6 +80,7 @@ class VaultFile {
       'isSyncedToCloud': isSyncedToCloud ? 1 : 0,
       'isDeleted': isDeleted ? 1 : 0,
       'deletedAt': deletedAt?.toIso8601String(),
+      'folderId': folderId,
     };
   }
 
@@ -70,6 +95,7 @@ class VaultFile {
       isSyncedToCloud: map['isSyncedToCloud'] == 1,
       isDeleted: map['isDeleted'] == 1,
       deletedAt: map['deletedAt'] != null ? DateTime.parse(map['deletedAt'] as String) : null,
+      folderId: map['folderId'] as int?,
     );
   }
 }

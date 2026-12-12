@@ -92,7 +92,6 @@ class _AuthScreenState extends State<AuthScreen> {
 
     final isValid = await widget.authService.verifyPassword(pass);
     if (isValid) {
-      // Auto-enable biometrics for next time if available
       if (await widget.authService.isBiometricsAvailable()) {
         await widget.authService.enableBiometrics(pass);
       }
@@ -207,6 +206,16 @@ class _AuthScreenState extends State<AuthScreen> {
                     tooltip: 'Unlock with Biometrics',
                   ),
                 ],
+                const SizedBox(height: 48),
+                const Text(
+                  'Maintained with ❤️ by Abdul Aleem',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: Colors.white38,
+                    letterSpacing: 0.5,
+                  ),
+                ),
               ],
             ),
           ),

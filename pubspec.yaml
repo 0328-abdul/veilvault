@@ -1,8 +1,8 @@
 name: veilvault
-description: Private Encrypted Photo Storage.
+description: Zero-Knowledge Private Encrypted Vault.
 
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.1.0+3
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -36,7 +36,7 @@ dependencies:
   video_player: ^2.14.1
   gal: ^3.0.1
   receive_sharing_intent: 1.8.0
-
+  open_filex: ^5.0.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

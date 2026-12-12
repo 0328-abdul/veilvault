@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:path/path.dart' as p;
 import '../../models/vault_file.dart';
+import '../../models/vault_folder.dart';
 import '../cloud_sync/drive_service.dart';
 import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
@@ -14,13 +15,12 @@ class VaultService {
 
   VaultService(this._encryptor, this._repository);
 
-  /// Takes an unencrypted file, encrypts it, stores it in the local vault,
-  /// saves the metadata to SQLite DB, and optionally deletes the original unencrypted file if deleteOriginal is true.
   Future<VaultFile> encryptAndStoreFile({
     required File inputFile,
     required String password,
     bool deleteOriginal = false,
     String? contentUri,
+    int? folderId,
   }) async {
     final encryptedFile = await _repository.createEmptyEncryptedFile();
 
@@ -36,25 +36,23 @@ class VaultService {
 
       final size = await encryptedFile.length();
       final ext = p.extension(originalName).toLowerCase();
-      final isVideo = ['.mp4', '.mov', '.avi', '.mkv'].contains(ext);
+      final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
 
       final vaultFile = await _repository.saveEncryptedMetadata(
         originalName: originalName,
         encryptedFileName: p.basename(encryptedFile.path),
         size: size,
         isVideo: isVideo,
+        folderId: folderId,
       );
 
-      // If Move mode was chosen, delete the original unencrypted photo from phone gallery
       if (deleteOriginal) {
-        // 1. Delete temp cache file if created by file_picker
         try {
           if (await inputFile.exists()) {
             await inputFile.delete();
           }
         } catch (_) {}
 
-        // 2. Delete original media from Android MediaStore using SAF contentUri / fileName / fileSize
         try {
           await _securityChannel.invokeMethod('deleteFromGallery', {
             'contentUri': contentUri,
@@ -73,24 +71,61 @@ class VaultService {
     }
   }
 
-  /// Exports/Decrypts a file back to the device's public Gallery (Pictures/Videos).
+  // --- Folder Management Methods ---
+
+  Future<VaultFolder> createFolder(String name, {int? parentId}) async {
+    return await _repository.createFolder(name, parentId: parentId);
+  }
+
+  Future<List<VaultFolder>> getFolders({int? parentId}) async {
+    return await _repository.getFolders(parentId: parentId);
+  }
+
+  Future<void> renameFolder(int id, String newName) async {
+    await _repository.renameFolder(id, newName);
+  }
+
+  Future<void> deleteFolder(int id) async {
+    await _repository.deleteFolder(id);
+  }
+
+  Future<void> moveFilesToFolder(List<int> fileIds, int? targetFolderId) async {
+    for (var id in fileIds) {
+      await _repository.moveFileToFolder(id, targetFolderId);
+    }
+  }
+
+  Future<List<VaultFile>> getFilesByFolder({int? folderId}) async {
+    return await _repository.getFilesByFolder(folderId: folderId);
+  }
+
+  Future<List<VaultFile>> getAllActiveFiles() async {
+    return await _repository.getAllActiveFiles();
+  }
+
   Future<void> exportToGallery({
     required VaultFile vaultFile,
     required String password,
   }) async {
     final tempFile = await decryptForViewing(vaultFile: vaultFile, password: password);
     try {
-      if (vaultFile.isVideo) {
+      if (vaultFile.category == VaultFileCategory.video) {
         await Gal.putVideo(tempFile.path);
-      } else {
+      } else if (vaultFile.category == VaultFileCategory.image) {
         await Gal.putImage(tempFile.path);
+      } else {
+        final downloadsDir = Directory('/storage/emulated/0/Download');
+        if (!await downloadsDir.exists()) {
+          await downloadsDir.create(recursive: true);
+        }
+        final dest = File(p.join(downloadsDir.path, vaultFile.originalName));
+        await tempFile.copy(dest.path);
       }
     } finally {
       await secureCleanup(tempFile);
     }
   }
 
-  /// Downloads an encrypted backup from Google Drive and restores it to local vault storage & SQLite DB.
   Future<VaultFile> restoreEncryptedBackup({
     required String driveFileId,
     required String fileName,
@@ -106,7 +141,7 @@ class VaultService {
 
       final size = await encryptedFile.length();
       final ext = p.extension(fileName).toLowerCase();
-      final isVideo = ['.mp4', '.mov', '.avi', '.mkv'].contains(ext);
+      final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
 
       return await _repository.saveEncryptedMetadata(
         originalName: fileName,
@@ -161,7 +196,9 @@ class VaultService {
   }
 
   Future<void> softDeleteFile(VaultFile vaultFile) async {
-    await _repository.softDeleteFile(vaultFile);
+    if (vaultFile.id != null) {
+      await _repository.softDeleteFile(vaultFile);
+    }
   }
 
   Future<void> restoreFromTrash(VaultFile vaultFile) async {

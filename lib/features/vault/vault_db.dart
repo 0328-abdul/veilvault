@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../../models/vault_file.dart';
+import '../../models/vault_folder.dart';
 
 class VaultDatabase {
   static final VaultDatabase instance = VaultDatabase._init();
@@ -20,13 +21,23 @@ class VaultDatabase {
 
     return await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: _createDB,
       onUpgrade: _onUpgrade,
     );
   }
 
   Future<void> _createDB(Database db, int version) async {
+    await db.execute('''
+CREATE TABLE vault_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  parentId INTEGER,
+  createdAt TEXT NOT NULL,
+  isDeleted INTEGER NOT NULL DEFAULT 0
+)
+''');
+
     await db.execute('''
 CREATE TABLE vault_files (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,7 +48,8 @@ CREATE TABLE vault_files (
   createdAt TEXT NOT NULL,
   isSyncedToCloud INTEGER NOT NULL,
   isDeleted INTEGER NOT NULL DEFAULT 0,
-  deletedAt TEXT
+  deletedAt TEXT,
+  folderId INTEGER
 )
 ''');
   }
@@ -47,7 +59,84 @@ CREATE TABLE vault_files (
       await db.execute('ALTER TABLE vault_files ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0');
       await db.execute('ALTER TABLE vault_files ADD COLUMN deletedAt TEXT');
     }
+    if (oldVersion < 3) {
+      await db.execute('''
+CREATE TABLE IF NOT EXISTS vault_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  parentId INTEGER,
+  createdAt TEXT NOT NULL,
+  isDeleted INTEGER NOT NULL DEFAULT 0
+)
+''');
+      try {
+        await db.execute('ALTER TABLE vault_files ADD COLUMN folderId INTEGER');
+      } catch (_) {}
+    }
   }
+
+  // --- Folder Operations ---
+
+  Future<VaultFolder> createFolder(VaultFolder folder) async {
+    final db = await instance.database;
+    final id = await db.insert('vault_folders', folder.toMap());
+    return folder.copyWith(id: id);
+  }
+
+  Future<List<VaultFolder>> readActiveFolders({int? parentId}) async {
+    final db = await instance.database;
+    String where;
+    List<dynamic> whereArgs;
+
+    if (parentId == null) {
+      where = 'isDeleted = 0 AND parentId IS NULL';
+      whereArgs = [];
+    } else {
+      where = 'isDeleted = 0 AND parentId = ?';
+      whereArgs = [parentId];
+    }
+
+    final result = await db.query(
+      'vault_folders',
+      where: where,
+      whereArgs: whereArgs,
+      orderBy: 'name ASC',
+    );
+    return result.map((json) => VaultFolder.fromMap(json)).toList();
+  }
+
+  Future<int> renameFolder(int id, String newName) async {
+    final db = await instance.database;
+    return await db.update(
+      'vault_folders',
+      {'name': newName},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<int> softDeleteFolder(int id) async {
+    final db = await instance.database;
+    // Also soft delete all files inside this folder
+    await db.update(
+      'vault_files',
+      {
+        'isDeleted': 1,
+        'deletedAt': DateTime.now().toIso8601String(),
+      },
+      where: 'folderId = ?',
+      whereArgs: [id],
+    );
+
+    return await db.update(
+      'vault_folders',
+      {'isDeleted': 1},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  // --- File Operations ---
 
   Future<VaultFile> create(VaultFile file) async {
     final db = await instance.database;
@@ -55,7 +144,29 @@ CREATE TABLE vault_files (
     return file.copyWith(id: id);
   }
 
-  Future<List<VaultFile>> readActiveFiles() async {
+  Future<List<VaultFile>> readActiveFiles({int? folderId}) async {
+    final db = await instance.database;
+    String where;
+    List<dynamic> whereArgs;
+
+    if (folderId == null) {
+      where = 'isDeleted = 0 AND folderId IS NULL';
+      whereArgs = [];
+    } else {
+      where = 'isDeleted = 0 AND folderId = ?';
+      whereArgs = [folderId];
+    }
+
+    final result = await db.query(
+      'vault_files',
+      where: where,
+      whereArgs: whereArgs,
+      orderBy: 'createdAt DESC',
+    );
+    return result.map((json) => VaultFile.fromMap(json)).toList();
+  }
+
+  Future<List<VaultFile>> readAllActiveFiles() async {
     final db = await instance.database;
     final result = await db.query(
       'vault_files',
@@ -63,6 +174,16 @@ CREATE TABLE vault_files (
       orderBy: 'createdAt DESC',
     );
     return result.map((json) => VaultFile.fromMap(json)).toList();
+  }
+
+  Future<int> moveFileToFolder(int fileId, int? folderId) async {
+    final db = await instance.database;
+    return await db.update(
+      'vault_files',
+      {'folderId': folderId},
+      where: 'id = ?',
+      whereArgs: [fileId],
+    );
   }
 
   Future<List<VaultFile>> readTrashFiles() async {

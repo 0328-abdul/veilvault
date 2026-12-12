@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../../models/vault_file.dart';
+import '../../models/vault_folder.dart';
 import 'vault_db.dart';
 
 class VaultRepository {
@@ -41,6 +42,7 @@ class VaultRepository {
     required String encryptedFileName,
     required int size,
     required bool isVideo,
+    int? folderId,
   }) async {
     final file = VaultFile(
       originalName: originalName,
@@ -50,9 +52,45 @@ class VaultRepository {
       createdAt: DateTime.now(),
       isSyncedToCloud: false,
       isDeleted: false,
+      folderId: folderId,
     );
 
     return await _db.create(file);
+  }
+
+  // --- Folder Operations ---
+
+  Future<VaultFolder> createFolder(String name, {int? parentId}) async {
+    final folder = VaultFolder(
+      name: name,
+      parentId: parentId,
+      createdAt: DateTime.now(),
+    );
+    return await _db.createFolder(folder);
+  }
+
+  Future<List<VaultFolder>> getFolders({int? parentId}) async {
+    return await _db.readActiveFolders(parentId: parentId);
+  }
+
+  Future<void> renameFolder(int id, String newName) async {
+    await _db.renameFolder(id, newName);
+  }
+
+  Future<void> deleteFolder(int id) async {
+    await _db.softDeleteFolder(id);
+  }
+
+  Future<void> moveFileToFolder(int fileId, int? folderId) async {
+    await _db.moveFileToFolder(fileId, folderId);
+  }
+
+  Future<List<VaultFile>> getFilesByFolder({int? folderId}) async {
+    return await _db.readActiveFiles(folderId: folderId);
+  }
+
+  Future<List<VaultFile>> getAllActiveFiles() async {
+    return await _db.readAllActiveFiles();
   }
 
   Future<List<VaultFile>> getAllFiles() async {
@@ -86,13 +124,11 @@ class VaultRepository {
   }
 
   Future<void> deleteFilePermanently(VaultFile vaultFile) async {
-    // 1. Delete local encrypted file if it exists
     final localFile = await getLocalEncryptedFile(vaultFile);
     if (localFile != null && await localFile.exists()) {
       await localFile.delete();
     }
 
-    // 2. Delete metadata from SQLite DB
     if (vaultFile.id != null) {
       await _db.deletePermanently(vaultFile.id!);
     }
