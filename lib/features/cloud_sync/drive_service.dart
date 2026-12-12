@@ -1,0 +1,112 @@
+import 'dart:io';
+import 'package:google_sign_in/google_sign_in.dart';
+import 'package:googleapis/drive/v3.dart' as drive;
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+
+class GoogleAuthClient extends http.BaseClient {
+  final Map<String, String> _headers;
+  final http.Client _client = http.Client();
+
+  GoogleAuthClient(this._headers);
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    request.headers.addAll(_headers);
+    return _client.send(request);
+  }
+}
+
+class DriveService {
+  final GoogleSignIn _googleSignIn = GoogleSignIn(
+    scopes: [
+      drive.DriveApi.driveAppdataScope,
+    ],
+  );
+
+  GoogleSignInAccount? _currentUser;
+  drive.DriveApi? _driveApi;
+
+  GoogleSignInAccount? get currentUser => _currentUser;
+  bool get isSignedIn => _currentUser != null;
+
+  /// Signs in the user with Google OAuth 2.0.
+  Future<bool> signIn() async {
+    try {
+      _currentUser = await _googleSignIn.signIn();
+      if (_currentUser == null) return false;
+
+      final authHeaders = await _currentUser!.authHeaders;
+      final authenticateClient = GoogleAuthClient(authHeaders);
+      _driveApi = drive.DriveApi(authenticateClient);
+
+      return true;
+    } catch (e) {
+      rethrow;
+    }
+  }
+
+  /// Signs out from Google Account.
+  Future<void> signOut() async {
+    await _googleSignIn.signOut();
+    _currentUser = null;
+    _driveApi = null;
+  }
+
+  /// Uploads an ENCRYPTED file blob to the private Google Drive appDataFolder.
+  /// Zero-knowledge guarantee: Only binary encrypted blobs touch the network.
+  Future<drive.File> uploadEncryptedFile(File encryptedFile) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    final fileName = p.basename(encryptedFile.path);
+    final driveFile = drive.File()
+      ..name = fileName
+      ..parents = ['appDataFolder'];
+
+    final media = drive.Media(
+      encryptedFile.openRead(),
+      await encryptedFile.length(),
+    );
+
+    return await _driveApi!.files.create(
+      driveFile,
+      uploadMedia: media,
+    );
+  }
+
+  /// Lists all encrypted backups present in the Google Drive appDataFolder.
+  Future<List<drive.File>> listEncryptedBackups() async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    final fileList = await _driveApi!.files.list(
+      spaces: 'appDataFolder',
+      $fields: 'files(id, name, size, createdTime)',
+    );
+
+    return fileList.files ?? [];
+  }
+
+  /// Downloads an encrypted file from Google Drive to a local file destination.
+  Future<void> downloadEncryptedFile({
+    required String fileId,
+    required File destinationFile,
+  }) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    final drive.Media media = await _driveApi!.files.get(
+      fileId,
+      downloadOptions: drive.DownloadOptions.fullMedia,
+    ) as drive.Media;
+
+    final outSink = destinationFile.openWrite();
+    await outSink.addStream(media.stream);
+    await outSink.flush();
+    await outSink.close();
+  }
+
+  /// Deletes a cloud backup from Google Drive.
+  Future<void> deleteBackup(String fileId) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+    await _driveApi!.files.delete(fileId);
+  }
+}

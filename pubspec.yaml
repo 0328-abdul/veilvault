@@ -1,0 +1,47 @@
+name: veilvault
+description: Private Encrypted Photo Storage.
+
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # State Management & Routing
+  flutter_riverpod: ^2.4.9
+  go_router: ^12.1.1
+
+  # Cryptography
+  sodium_libs: ^3.0.1
+
+  # Secure Storage & Biometrics
+  flutter_secure_storage: ^9.0.0
+  local_auth: ^2.1.7
+
+  # Local DB & Files
+  sqflite: ^2.3.0
+  path_provider: ^2.1.6
+  file_picker: ^8.1.4
+
+  # Cloud Sync (Google Drive)
+  google_sign_in: ^6.2.1
+  googleapis: ^13.1.0
+  googleapis_auth: ^1.4.1
+  uuid: ^4.7.0
+  path: ^1.9.1
+  video_player: ^2.14.1
+  gal: ^3.0.1
+  receive_sharing_intent: 1.8.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.1
+  image: ^4.13.1
+
+flutter:
+  uses-material-design: true
