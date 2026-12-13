@@ -1266,10 +1266,9 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
   late int _currentIndex;
   late List<VaultFile> _currentFiles;
 
-  // Active Cache: index -> decrypted File
+  // Cache: index -> decrypted File
   final Map<int, File> _decryptedCache = {};
-  final Map<int, bool> _loadingState = {};
-  final Set<int> _inFlightLoads = {};
+  final Set<int> _loadingIndices = {};
 
   @override
   void initState() {
@@ -1278,7 +1277,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
     _currentFiles = List.from(widget.files);
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: _currentIndex);
-    _updatePreFetchWindow(_currentIndex);
+    _loadSingleFile(_currentIndex);
   }
 
   @override
@@ -1299,63 +1298,59 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
   Future<void> _wipeEntireCache() async {
     final cachedFiles = List<File>.from(_decryptedCache.values);
     _decryptedCache.clear();
-    _loadingState.clear();
-    _inFlightLoads.clear();
+    _loadingIndices.clear();
     for (var file in cachedFiles) {
       await widget.vaultService.secureCleanup(file);
     }
   }
 
-  Future<void> _updatePreFetchWindow(int centerIndex) async {
-    final activeIndices = {centerIndex, centerIndex + 1, centerIndex - 1};
+  Future<void> _loadSingleFile(int index) async {
+    if (index < 0 || index >= _currentFiles.length) return;
+    final vaultFile = _currentFiles[index];
 
-    // 1. Evict and 0-byte wipe any cached file outside the 3-page active window
-    final cachedIndices = List<int>.from(_decryptedCache.keys);
-    for (var idx in cachedIndices) {
-      if (!activeIndices.contains(idx)) {
-        final fileToWipe = _decryptedCache.remove(idx);
-        _loadingState.remove(idx);
-        if (fileToWipe != null) {
-          await widget.vaultService.secureCleanup(fileToWipe);
+    // Evict old cache items if cache size exceeds 3 items (keep window [index-1, index, index+1])
+    final activeWindow = {index - 1, index, index + 1};
+    final cachedKeys = List<int>.from(_decryptedCache.keys);
+    for (var k in cachedKeys) {
+      if (!activeWindow.contains(k)) {
+        final fileToEvict = _decryptedCache.remove(k);
+        _loadingIndices.remove(k);
+        if (fileToEvict != null) {
+          await widget.vaultService.secureCleanup(fileToEvict);
         }
       }
     }
 
-    // 2. Pre-fetch missing pages in active window [centerIndex-1, centerIndex, centerIndex+1]
-    for (var idx in activeIndices) {
-      if (idx >= 0 && idx < _currentFiles.length) {
-        if (!_decryptedCache.containsKey(idx) && !_inFlightLoads.contains(idx)) {
-          _fetchSinglePage(idx);
-        }
-      }
+    if (_decryptedCache.containsKey(index) || _loadingIndices.contains(index)) {
+      return;
     }
-  }
 
-  Future<void> _fetchSinglePage(int idx) async {
-    if (_inFlightLoads.contains(idx)) return;
-    _inFlightLoads.add(idx);
-    if (mounted) setState(() => _loadingState[idx] = true);
+    _loadingIndices.add(index);
+    if (mounted) setState(() {});
 
     try {
-      final vaultFile = _currentFiles[idx];
       final tempFile = await widget.vaultService.decryptForViewing(
         vaultFile: vaultFile,
         password: widget.masterPassword,
       );
 
-      // Verify that this index is still within active window before storing in cache
-      if (mounted && (_currentIndex - idx).abs() <= 1) {
+      if (mounted && (_currentIndex - index).abs() <= 1) {
         setState(() {
-          _decryptedCache[idx] = tempFile;
-          _loadingState[idx] = false;
+          _decryptedCache[index] = tempFile;
         });
       } else {
         await widget.vaultService.secureCleanup(tempFile);
       }
     } catch (_) {
-      if (mounted) setState(() => _loadingState[idx] = false);
     } finally {
-      _inFlightLoads.remove(idx);
+      _loadingIndices.remove(index);
+      if (mounted) setState(() {});
+    }
+
+    // Quietly pre-fetch next page sequentially ONLY after current page finishes loading
+    final nextIdx = index + 1;
+    if (nextIdx < _currentFiles.length && !_decryptedCache.containsKey(nextIdx) && !_loadingIndices.contains(nextIdx)) {
+      _loadSingleFile(nextIdx);
     }
   }
 
@@ -1398,8 +1393,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
   Future<void> _moveCurrentToTrash() async {
     if (_currentFiles.isEmpty) return;
     final vaultFile = _currentFiles[_currentIndex];
-    
-    // Wipe cached file for current page immediately
+
     final fileToWipe = _decryptedCache.remove(_currentIndex);
     if (fileToWipe != null) {
       await widget.vaultService.secureCleanup(fileToWipe);
@@ -1420,7 +1414,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
             _currentIndex = _currentFiles.length - 1;
           }
           _pageController.jumpToPage(_currentIndex);
-          _updatePreFetchWindow(_currentIndex);
+          _loadSingleFile(_currentIndex);
         }
       });
     }
@@ -1452,18 +1446,17 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
       ),
       body: PageView.builder(
         controller: _pageController,
-        allowImplicitScrolling: true,
         onPageChanged: (index) {
           setState(() {
             _currentIndex = index;
           });
-          Future.microtask(() => _updatePreFetchWindow(index));
+          _loadSingleFile(index);
         },
         itemCount: _currentFiles.length,
         itemBuilder: (context, index) {
           final file = _currentFiles[index];
           final tempFile = _decryptedCache[index];
-          final isLoading = _loadingState[index] == true;
+          final isLoading = _loadingIndices.contains(index);
 
           return _FileViewerItem(
             key: ValueKey(file.encryptedFileName),
