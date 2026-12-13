@@ -194,6 +194,15 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     );
 
     if (name != null && name.isNotEmpty) {
+      final isDuplicate = _folders.any((f) => f.name.toLowerCase() == name.toLowerCase());
+      if (isDuplicate) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('A folder named "$name" already exists in this directory.')),
+          );
+        }
+        return;
+      }
       await widget.vaultService.createFolder(name, parentId: _currentFolder?.id);
       await loadFiles();
       if (mounted) {
@@ -235,6 +244,15 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     );
 
     if (name != null && name.isNotEmpty && folder.id != null) {
+      final isDuplicate = _folders.any((f) => f.id != folder.id && f.name.toLowerCase() == name.toLowerCase());
+      if (isDuplicate) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('A folder named "$name" already exists in this directory.')),
+          );
+        }
+        return;
+      }
       await widget.vaultService.renameFolder(folder.id!, name);
       await loadFiles();
     }
@@ -1418,9 +1436,20 @@ class _FileViewerItemState extends State<_FileViewerItem> {
 
   @override
   void dispose() {
-    _videoController?.dispose();
-    if (_tempFile != null) {
-      widget.vaultService.secureCleanup(_tempFile!);
+    final tempToClean = _tempFile;
+    final controllerToClean = _videoController;
+
+    _videoController = null;
+    _tempFile = null;
+
+    if (controllerToClean != null) {
+      controllerToClean.dispose();
+    }
+
+    if (tempToClean != null) {
+      Future.delayed(const Duration(milliseconds: 100), () async {
+        await widget.vaultService.secureCleanup(tempToClean);
+      });
     }
     super.dispose();
   }

@@ -50,9 +50,15 @@ class _AuthScreenState extends State<AuthScreen> {
       }
     } catch (e) {
       if (!isAutoPrompt && mounted) {
+        final errStr = e.toString().toLowerCase();
+        final isLockout = errStr.contains('lockedout') || errStr.contains('lockout') || errStr.contains('many attempts');
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.toString().replaceAll('Exception: ', '')),
+            content: Text(
+              isLockout
+                  ? 'Too many failed biometric attempts. Please unlock using your Master Password.'
+                  : e.toString().replaceAll('Exception: ', ''),
+            ),
             backgroundColor: Colors.amber[900],
           ),
         );
