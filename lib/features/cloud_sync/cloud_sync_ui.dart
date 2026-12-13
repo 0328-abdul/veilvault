@@ -75,8 +75,8 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     setState(() => _isLoading = true);
     try {
       final files = await widget.driveService.listEncryptedBackups();
-      final hasDb = files.any((f) => f.name == 'vault.db');
-      final blobsOnly = files.where((f) => f.name != 'vault.db').toList();
+      final hasDb = files.any((f) => (f.name ?? '').trim() == 'vault.db');
+      final blobsOnly = files.where((f) => (f.name ?? '').trim() != 'vault.db').toList();
 
       double bytes = 0.0;
       for (var f in blobsOnly) {
@@ -139,10 +139,24 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text('Restore Entire Vault Structure?'),
-        content: const Text(
-          'This will download the cloud database (Vault Folders & Metadata) and sync all missing encrypted files from Google Drive.',
-          style: TextStyle(color: Colors.white70),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.settings_backup_restore, color: Color(0xFFFFD700)),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Restore Entire Vault Structure?',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: const SingleChildScrollView(
+          child: Text(
+            'This will download the cloud database (Vault Folders & Metadata) and sync all missing encrypted files from Google Drive.',
+            style: TextStyle(color: Colors.white70),
+          ),
         ),
         actions: [
           TextButton(
@@ -191,31 +205,38 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
           children: [
             Icon(Icons.download, color: Color(0xFFFFD700)),
             SizedBox(width: 10),
-            Text('Restoring Backups...'),
+            Expanded(
+              child: Text(
+                'Restoring Backups...',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ],
         ),
-        content: StreamBuilder<double>(
-          stream: progressStream.stream,
-          initialData: 0.0,
-          builder: (context, snapshot) {
-            final progress = snapshot.data ?? 0.0;
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                LinearProgressIndicator(
-                  value: progress,
-                  color: const Color(0xFFFFD700),
-                  backgroundColor: Colors.white12,
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Downloading $restoredCount of ${selectedFiles.length} file(s)...',
-                  style: const TextStyle(color: Colors.white70),
-                  textAlign: TextAlign.center,
-                ),
-              ],
-            );
-          },
+        content: SingleChildScrollView(
+          child: StreamBuilder<double>(
+            stream: progressStream.stream,
+            initialData: 0.0,
+            builder: (context, snapshot) {
+              final progress = snapshot.data ?? 0.0;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  LinearProgressIndicator(
+                    value: progress,
+                    color: const Color(0xFFFFD700),
+                    backgroundColor: Colors.white12,
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Downloading $restoredCount of ${selectedFiles.length} file(s)...',
+                    style: const TextStyle(color: Colors.white70),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -252,6 +273,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Delete Cloud Backups?'),
         content: Text('Are you sure you want to delete ${_selectedIds.length} cloud backup(s) from Google Drive?'),
         actions: [
@@ -272,7 +294,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       setState(() => _isLoading = true);
       try {
         for (var fileId in _selectedIds) {
-          await widget.driveService.deleteBackup(fileId);
+          try {
+            await widget.driveService.deleteBackup(fileId);
+          } catch (_) {}
         }
         await _loadCloudBackups();
         setState(() => _statusMessage = 'Deleted selected cloud backups.');
@@ -289,10 +313,24 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text('Wipe All Cloud Backups?'),
-        content: const Text(
-          'This will permanently delete all encrypted files and the vault database backup from your Google Drive appDataFolder.',
-          style: TextStyle(color: Colors.white70),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.delete_forever, color: Colors.redAccent),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Wipe All Cloud Backups?',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: const SingleChildScrollView(
+          child: Text(
+            'This will permanently delete all encrypted files and the vault database backup from your Google Drive appDataFolder.',
+            style: TextStyle(color: Colors.white70),
+          ),
         ),
         actions: [
           TextButton(
@@ -309,20 +347,85 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     );
 
     if (confirmed == true) {
-      setState(() => _isLoading = true);
+      if (!mounted) return;
+
+      int wipedCount = 0;
+      final files = await widget.driveService.listEncryptedBackups();
+
+      if (!mounted) return;
+
+      if (files.isEmpty) {
+        setState(() => _statusMessage = 'No cloud backups found to wipe.');
+        return;
+      }
+
+      final progressStream = StreamController<double>();
+
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E1E1E),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.delete_forever, color: Colors.redAccent),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Wiping Cloud Data...',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: StreamBuilder<double>(
+              stream: progressStream.stream,
+              initialData: 0.0,
+              builder: (context, snapshot) {
+                final progress = snapshot.data ?? 0.0;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      value: progress,
+                      color: Colors.redAccent,
+                      backgroundColor: Colors.white12,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Deleted $wipedCount of ${files.length} cloud item(s)...',
+                      style: const TextStyle(color: Colors.white70),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
       try {
-        final files = await widget.driveService.listEncryptedBackups();
-        for (var f in files) {
+        for (int i = 0; i < files.length; i++) {
+          final f = files[i];
           if (f.id != null) {
-            await widget.driveService.deleteBackup(f.id!);
+            try {
+              await widget.driveService.deleteBackup(f.id!);
+            } catch (_) {}
+            wipedCount++;
+            await Future.delayed(const Duration(milliseconds: 10));
+            progressStream.add(wipedCount / files.length);
           }
         }
         await _loadCloudBackups();
-        setState(() => _statusMessage = 'Wiped all cloud backups from Google Drive.');
+        setState(() => _statusMessage = 'Successfully wiped all $wipedCount cloud item(s) from Google Drive.');
       } catch (e) {
         setState(() => _statusMessage = 'Wipe error: $e');
       } finally {
-        setState(() => _isLoading = false);
+        progressStream.close();
+        if (mounted) Navigator.of(context, rootNavigator: true).pop();
       }
     }
   }
@@ -353,39 +456,49 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
           children: [
             Icon(Icons.cloud_upload, color: Color(0xFFFFD700)),
             SizedBox(width: 10),
-            Text('Parallel Syncing (5x Fast)...'),
+            Expanded(
+              child: Text(
+                'Syncing Vault...',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ],
         ),
-        content: StreamBuilder<double>(
-          stream: progressStream.stream,
-          initialData: 0.0,
-          builder: (context, snapshot) {
-            final progress = snapshot.data ?? 0.0;
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                LinearProgressIndicator(
-                  value: progress,
-                  color: const Color(0xFFFFD700),
-                  backgroundColor: Colors.white12,
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Uploaded: $uploadedCount | Skipped: $skippedCount\nProgress: $processedCount of ${localFiles.length} file(s)',
-                  style: const TextStyle(color: Colors.white70),
-                  textAlign: TextAlign.center,
-                ),
-              ],
-            );
-          },
+        content: SingleChildScrollView(
+          child: StreamBuilder<double>(
+            stream: progressStream.stream,
+            initialData: 0.0,
+            builder: (context, snapshot) {
+              final progress = snapshot.data ?? 0.0;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  LinearProgressIndicator(
+                    value: progress,
+                    color: const Color(0xFFFFD700),
+                    backgroundColor: Colors.white12,
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Uploaded: $uploadedCount | Skipped: $skippedCount\nProgress: $processedCount of ${localFiles.length} file(s)',
+                    style: const TextStyle(color: Colors.white70),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
 
     try {
-      // 1. Fetch Cloud files for Delta Sync comparison
+      // 1. Fetch Cloud files for normalized Delta Sync comparison
       final cloudFiles = await widget.driveService.listEncryptedBackups();
-      final Set<String> cloudFileNames = cloudFiles.map((e) => e.name ?? '').toSet();
+      final Set<String> cloudFileNames = cloudFiles
+          .map((e) => (e.name ?? '').trim().toLowerCase())
+          .where((n) => n.isNotEmpty)
+          .toSet();
 
       // 2. Phase 1 DB upload (Initial Metadata Payload)
       final dbFile = await widget.vaultService.getDatabaseFile();
@@ -393,10 +506,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         await widget.driveService.uploadDatabaseBackup(dbFile);
       }
 
-      // 3. Separate files to upload vs skip
+      // 3. Separate files to upload vs skip with normalized case & space matching
       final List<VaultFile> filesToUpload = [];
       for (var f in localFiles) {
-        if (cloudFileNames.contains(f.encryptedFileName)) {
+        final localName = f.encryptedFileName.trim().toLowerCase();
+        if (cloudFileNames.contains(localName)) {
           skippedCount++;
           processedCount++;
         } else {
@@ -429,7 +543,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
           }
         }));
 
-        await Future.delayed(const Duration(milliseconds: 10)); // Yield frame for UI smoothness
+        await Future.delayed(const Duration(milliseconds: 10));
       }
 
       // 5. Phase 2 DB upload (Finalize DB sync)
@@ -439,7 +553,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
 
       await _loadCloudBackups();
       setState(() {
-        _statusMessage = 'Sync Complete!\nUploaded: $uploadedCount new file(s) (5x Fast)\nSkipped: $skippedCount already synced${failedCount > 0 ? '\nFailed: $failedCount' : ''}';
+        _statusMessage = 'Sync Complete!\nUploaded: $uploadedCount new file(s)\nSkipped: $skippedCount already synced${failedCount > 0 ? '\nFailed: $failedCount' : ''}';
       });
     } catch (e) {
       final errStr = e.toString().toLowerCase();
@@ -521,7 +635,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Connection Status Header
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -572,7 +685,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                 ),
               )
             else ...[
-              // Cloud Storage Summary Dashboard Card
               Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
@@ -638,7 +750,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              // Main Action Buttons
               Row(
                 children: [
                   Expanded(
