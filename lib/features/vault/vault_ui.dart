@@ -1261,23 +1261,102 @@ class FileViewerScreen extends StatefulWidget {
   State<FileViewerScreen> createState() => _FileViewerScreenState();
 }
 
-class _FileViewerScreenState extends State<FileViewerScreen> {
+class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBindingObserver {
   late PageController _pageController;
   late int _currentIndex;
   late List<VaultFile> _currentFiles;
 
+  // Active Cache: index -> decrypted File
+  final Map<int, File> _decryptedCache = {};
+  final Map<int, bool> _loadingState = {};
+  final Set<int> _inFlightLoads = {};
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _currentFiles = List.from(widget.files);
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: _currentIndex);
+    _updatePreFetchWindow(_currentIndex);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive || state == AppLifecycleState.hidden) {
+      _wipeEntireCache();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pageController.dispose();
+    _wipeEntireCache();
     super.dispose();
+  }
+
+  Future<void> _wipeEntireCache() async {
+    final cachedFiles = List<File>.from(_decryptedCache.values);
+    _decryptedCache.clear();
+    _loadingState.clear();
+    _inFlightLoads.clear();
+    for (var file in cachedFiles) {
+      await widget.vaultService.secureCleanup(file);
+    }
+  }
+
+  Future<void> _updatePreFetchWindow(int centerIndex) async {
+    final activeIndices = {centerIndex, centerIndex + 1, centerIndex - 1};
+
+    // 1. Evict and 0-byte wipe any cached file outside the 3-page active window
+    final cachedIndices = List<int>.from(_decryptedCache.keys);
+    for (var idx in cachedIndices) {
+      if (!activeIndices.contains(idx)) {
+        final fileToWipe = _decryptedCache.remove(idx);
+        _loadingState.remove(idx);
+        if (fileToWipe != null) {
+          await widget.vaultService.secureCleanup(fileToWipe);
+        }
+      }
+    }
+
+    // 2. Pre-fetch missing pages in active window [centerIndex-1, centerIndex, centerIndex+1]
+    for (var idx in activeIndices) {
+      if (idx >= 0 && idx < _currentFiles.length) {
+        if (!_decryptedCache.containsKey(idx) && !_inFlightLoads.contains(idx)) {
+          _fetchSinglePage(idx);
+        }
+      }
+    }
+  }
+
+  Future<void> _fetchSinglePage(int idx) async {
+    if (_inFlightLoads.contains(idx)) return;
+    _inFlightLoads.add(idx);
+    if (mounted) setState(() => _loadingState[idx] = true);
+
+    try {
+      final vaultFile = _currentFiles[idx];
+      final tempFile = await widget.vaultService.decryptForViewing(
+        vaultFile: vaultFile,
+        password: widget.masterPassword,
+      );
+
+      // Verify that this index is still within active window before storing in cache
+      if (mounted && (_currentIndex - idx).abs() <= 1) {
+        setState(() {
+          _decryptedCache[idx] = tempFile;
+          _loadingState[idx] = false;
+        });
+      } else {
+        await widget.vaultService.secureCleanup(tempFile);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingState[idx] = false);
+    } finally {
+      _inFlightLoads.remove(idx);
+    }
   }
 
   Future<void> _exportCurrentToPublicGallery() async {
@@ -1319,6 +1398,13 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   Future<void> _moveCurrentToTrash() async {
     if (_currentFiles.isEmpty) return;
     final vaultFile = _currentFiles[_currentIndex];
+    
+    // Wipe cached file for current page immediately
+    final fileToWipe = _decryptedCache.remove(_currentIndex);
+    if (fileToWipe != null) {
+      await widget.vaultService.secureCleanup(fileToWipe);
+    }
+
     await widget.vaultService.softDeleteFile(vaultFile);
 
     if (mounted) {
@@ -1334,6 +1420,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
             _currentIndex = _currentFiles.length - 1;
           }
           _pageController.jumpToPage(_currentIndex);
+          _updatePreFetchWindow(_currentIndex);
         }
       });
     }
@@ -1369,13 +1456,19 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
           setState(() {
             _currentIndex = index;
           });
+          _updatePreFetchWindow(index);
         },
         itemCount: _currentFiles.length,
         itemBuilder: (context, index) {
           final file = _currentFiles[index];
+          final tempFile = _decryptedCache[index];
+          final isLoading = _loadingState[index] == true;
+
           return _FileViewerItem(
             key: ValueKey(file.encryptedFileName),
             vaultFile: file,
+            tempFile: tempFile,
+            isLoading: isLoading,
             vaultService: widget.vaultService,
             masterPassword: widget.masterPassword,
           );
@@ -1387,12 +1480,16 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
 
 class _FileViewerItem extends StatefulWidget {
   final VaultFile vaultFile;
+  final File? tempFile;
+  final bool isLoading;
   final VaultService vaultService;
   final String masterPassword;
 
   const _FileViewerItem({
     super.key,
     required this.vaultFile,
+    required this.tempFile,
+    required this.isLoading,
     required this.vaultService,
     required this.masterPassword,
   });
@@ -1402,17 +1499,24 @@ class _FileViewerItem extends StatefulWidget {
 }
 
 class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObserver {
-  File? _tempFile;
   VideoPlayerController? _videoController;
   bool _isVideoInitialized = false;
-  bool _isError = false;
-  String _errorMessage = 'Failed to decrypt file';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _decryptAndLoad();
+    if (widget.tempFile != null && widget.vaultFile.category == VaultFileCategory.video) {
+      _initVideoPlayer();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_FileViewerItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.tempFile != null && oldWidget.tempFile == null && widget.vaultFile.category == VaultFileCategory.video) {
+      _initVideoPlayer();
+    }
   }
 
   @override
@@ -1424,39 +1528,9 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
     }
   }
 
-  Future<void> _decryptAndLoad() async {
-    try {
-      final tempFile = await widget.vaultService.decryptForViewing(
-        vaultFile: widget.vaultFile,
-        password: widget.masterPassword,
-      );
-      if (mounted) {
-        setState(() {
-          _tempFile = tempFile;
-        });
-        if (widget.vaultFile.category == VaultFileCategory.video) {
-          _initVideoPlayer();
-        }
-      } else {
-        await widget.vaultService.secureCleanup(tempFile);
-      }
-    } catch (e) {
-      if (mounted) {
-        final errStr = e.toString().toLowerCase();
-        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('space');
-        setState(() {
-          _isError = true;
-          _errorMessage = isDiskFull
-              ? 'Insufficient phone storage space to decrypt this file.'
-              : 'Failed to decrypt. Ensure Master Password matches the original device.';
-        });
-      }
-    }
-  }
-
   Future<void> _initVideoPlayer() async {
-    if (_tempFile == null) return;
-    _videoController = VideoPlayerController.file(_tempFile!);
+    if (widget.tempFile == null) return;
+    _videoController = VideoPlayerController.file(widget.tempFile!);
     await _videoController!.initialize();
     if (mounted) {
       setState(() => _isVideoInitialized = true);
@@ -1467,31 +1541,18 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    final tempToClean = _tempFile;
-    final controllerToClean = _videoController;
-
+    _videoController?.dispose();
     _videoController = null;
-    _tempFile = null;
-
-    if (controllerToClean != null) {
-      controllerToClean.dispose();
-    }
-
-    if (tempToClean != null) {
-      Future.delayed(const Duration(milliseconds: 100), () async {
-        await widget.vaultService.secureCleanup(tempToClean);
-      });
-    }
     super.dispose();
   }
 
   Future<void> _openWithSystemApp() async {
-    if (_tempFile == null) return;
+    if (widget.tempFile == null) return;
     try {
       final secSettings = widget.vaultService.securitySettingsService;
       if (secSettings != null) secSettings.isIntentionalBackground = true;
 
-      await OpenFilex.open(_tempFile!.path);
+      await OpenFilex.open(widget.tempFile!.path);
 
       if (secSettings != null) secSettings.isIntentionalBackground = false;
     } catch (e) {
@@ -1505,26 +1566,7 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
 
   @override
   Widget build(BuildContext context) {
-    if (_isError) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.error_outline, size: 64, color: Colors.redAccent),
-              const SizedBox(height: 16),
-              Text(
-                _errorMessage,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 14),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    if (_tempFile == null) {
+    if (widget.tempFile == null || widget.isLoading) {
       return const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)));
     }
 
@@ -1532,7 +1574,7 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
 
     if (category == VaultFileCategory.image) {
       return InteractiveViewer(
-        child: Center(child: Image.file(_tempFile!)),
+        child: Center(child: Image.file(widget.tempFile!)),
       );
     } else if (category == VaultFileCategory.video) {
       return Center(
