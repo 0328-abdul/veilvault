@@ -33,21 +33,23 @@ class FileEncryptor {
     );
 
     final outSink = outputFile.openWrite();
-    outSink.add([version]); // Version (1 byte)
-    outSink.add(salt);      // Salt (16 bytes)
+    try {
+      outSink.add([version]); // Version (1 byte)
+      outSink.add(salt);      // Salt (16 bytes)
 
-    // 3. Encrypt file stream
-    final cipherStream = sodium.crypto.secretStream.pushChunked(
-      messageStream: inputFile.openRead(),
-      key: key,
-      chunkSize: chunkSize,
-    );
+      // 3. Encrypt file stream
+      final cipherStream = sodium.crypto.secretStream.pushChunked(
+        messageStream: inputFile.openRead(),
+        key: key,
+        chunkSize: chunkSize,
+      );
 
-    await outSink.addStream(cipherStream);
-    await outSink.flush();
-    await outSink.close();
-
-    key.dispose();
+      await outSink.addStream(cipherStream);
+      await outSink.flush();
+    } finally {
+      await outSink.close();
+      key.dispose();
+    }
   }
 
   /// Decrypts a file to a secure temporary location.
@@ -83,19 +85,21 @@ class FileEncryptor {
       alg: CryptoPwhashAlgorithm.argon2id13,
     );
 
-    // 4. Decrypt stream (starts after version + salt = 17 bytes)
-    final cipherStream = encryptedFile.openRead(1 + saltBytes);
-    final plainStream = sodium.crypto.secretStream.pullChunked(
-      cipherStream: cipherStream,
-      key: key,
-      chunkSize: chunkSize,
-    );
-
     final outSink = outputFile.openWrite();
-    await outSink.addStream(plainStream);
-    await outSink.flush();
-    await outSink.close();
+    try {
+      // 4. Decrypt stream (starts after version + salt = 17 bytes)
+      final cipherStream = encryptedFile.openRead(1 + saltBytes);
+      final plainStream = sodium.crypto.secretStream.pullChunked(
+        cipherStream: cipherStream,
+        key: key,
+        chunkSize: chunkSize,
+      );
 
-    key.dispose();
+      await outSink.addStream(plainStream);
+      await outSink.flush();
+    } finally {
+      await outSink.close();
+      key.dispose();
+    }
   }
 }

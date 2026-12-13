@@ -94,7 +94,13 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         _statusMessage = null;
       });
     } catch (e) {
-      setState(() => _statusMessage = 'Failed to load backups: $e');
+      final errStr = e.toString().toLowerCase();
+      if (errStr.contains('401') || errStr.contains('unauthorized')) {
+        await _handleSignOut();
+        setState(() => _statusMessage = 'Google session expired. Please connect again.');
+      } else {
+        setState(() => _statusMessage = 'Failed to load backups: $e');
+      }
     } finally {
       setState(() => _isLoading = false);
     }

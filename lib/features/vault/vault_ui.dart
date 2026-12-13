@@ -730,11 +730,14 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   void _toggleSelectAll() {
     setState(() {
       final filtered = _filteredFiles;
-      if (_selectedIds.length == filtered.length) {
-        _selectedIds.clear();
-        _isSelectionMode = false;
+      final areAllFilteredSelected = filtered.isNotEmpty && filtered.every((file) => file.id != null && _selectedIds.contains(file.id));
+
+      if (areAllFilteredSelected) {
+        for (var file in filtered) {
+          if (file.id != null) _selectedIds.remove(file.id!);
+        }
+        if (_selectedIds.isEmpty) _isSelectionMode = false;
       } else {
-        _selectedIds.clear();
         for (var file in filtered) {
           if (file.id != null) _selectedIds.add(file.id!);
         }
