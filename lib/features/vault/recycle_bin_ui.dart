@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
 import '../../models/vault_file.dart';
 import '../../models/vault_folder.dart';
+import '../cloud_sync/drive_service.dart';
 import 'vault_service.dart';
 
 class RecycleBinScreen extends StatefulWidget {
   final VaultService vaultService;
+  final DriveService? driveService;
 
   const RecycleBinScreen({
     super.key,
     required this.vaultService,
+    this.driveService,
   });
 
   @override
@@ -72,7 +75,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   Future<void> _batchRestore() async {
     for (var file in _trashFiles) {
       if (file.id != null && _selectedIds.contains(file.id)) {
-        await widget.vaultService.restoreFromTrash(file);
+        await widget.vaultService.restoreFromTrash(file, driveService: widget.driveService);
       }
     }
     await _loadTrash();
@@ -152,7 +155,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   }
 
   Future<void> _restoreFile(VaultFile file) async {
-    await widget.vaultService.restoreFromTrash(file);
+    await widget.vaultService.restoreFromTrash(file, driveService: widget.driveService);
     await _loadTrash();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(

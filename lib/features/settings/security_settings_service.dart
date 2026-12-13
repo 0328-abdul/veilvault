@@ -4,8 +4,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class SecuritySettingsService {
   static const _channel = MethodChannel('com.example.veilvault/security');
   static const String _keyFlagSecureEnabled = 'flag_secure_enabled';
+  static const String _keyAutoLockEnabled = 'auto_lock_enabled';
 
   final FlutterSecureStorage _storage;
+
+  bool isIntentionalBackground = false;
 
   SecuritySettingsService({FlutterSecureStorage? storage})
       : _storage = storage ?? const FlutterSecureStorage();
@@ -26,14 +29,22 @@ class SecuritySettingsService {
         await _channel.invokeMethod('disableFlagSecure');
       }
       await _storage.write(key: _keyFlagSecureEnabled, value: enable ? 'true' : 'false');
-    } catch (e) {
-      // Platform channel error handling
-    }
+    } catch (_) {}
   }
 
   /// Initializes FLAG_SECURE on app launch.
   Future<void> applyInitialSecuritySettings() async {
     final enabled = await isFlagSecureEnabled();
     await setFlagSecure(enabled);
+  }
+
+  Future<bool> isAutoLockEnabled() async {
+    final value = await _storage.read(key: _keyAutoLockEnabled);
+    if (value == null) return false;
+    return value == 'true';
+  }
+
+  Future<void> setAutoLock(bool enable) async {
+    await _storage.write(key: _keyAutoLockEnabled, value: enable ? 'true' : 'false');
   }
 }

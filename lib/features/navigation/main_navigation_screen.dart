@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import '../auth/auth_service.dart';
 import '../cloud_sync/drive_service.dart';
 import '../cloud_sync/cloud_sync_ui.dart';
@@ -14,6 +15,8 @@ class MainNavigationScreen extends StatefulWidget {
   final SecuritySettingsService securitySettingsService;
   final String masterPassword;
   final VoidCallback onLockVault;
+  final List<SharedMediaFile>? pendingSharedMedia;
+  final VoidCallback? onClearSharedMedia;
 
   const MainNavigationScreen({
     super.key,
@@ -23,6 +26,8 @@ class MainNavigationScreen extends StatefulWidget {
     required this.securitySettingsService,
     required this.masterPassword,
     required this.onLockVault,
+    this.pendingSharedMedia,
+    this.onClearSharedMedia,
   });
 
   @override
@@ -36,7 +41,6 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   void _onTabTapped(int index) {
     setState(() => _currentIndex = index);
     if (index == 0) {
-      // Refresh local gallery list whenever switching to the Vault tab
       _vaultKey.currentState?.loadFiles();
     }
   }
@@ -48,6 +52,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         key: _vaultKey,
         vaultService: widget.vaultService,
         masterPassword: widget.masterPassword,
+        pendingSharedMedia: widget.pendingSharedMedia,
+        onClearSharedMedia: widget.onClearSharedMedia,
+        driveService: widget.driveService,
       ),
       CloudSyncScreen(
         driveService: widget.driveService,

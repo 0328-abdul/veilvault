@@ -9,12 +9,15 @@ import '../cloud_sync/drive_service.dart';
 import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
 
+import '../settings/security_settings_service.dart';
+
 class VaultService {
   final FileEncryptor _encryptor;
   final VaultRepository _repository;
+  final SecuritySettingsService? securitySettingsService;
   static const _securityChannel = MethodChannel('com.example.veilvault/security');
 
-  VaultService(this._encryptor, this._repository);
+  VaultService(this._encryptor, this._repository, {this.securitySettingsService});
 
   Future<VaultFile> encryptAndStoreFile({
     required File inputFile,

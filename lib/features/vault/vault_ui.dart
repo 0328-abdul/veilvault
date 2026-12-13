@@ -10,6 +10,7 @@ import 'dart:io';
 
 import '../../models/vault_file.dart';
 import '../../models/vault_folder.dart';
+import '../cloud_sync/drive_service.dart';
 import 'recycle_bin_ui.dart';
 import 'vault_service.dart';
 
@@ -18,11 +19,17 @@ enum VaultMediaTypeFilter { all, photos, videos, documents, audio }
 class VaultGalleryScreen extends StatefulWidget {
   final VaultService vaultService;
   final String masterPassword;
+  final List<SharedMediaFile>? pendingSharedMedia;
+  final VoidCallback? onClearSharedMedia;
+  final DriveService? driveService;
 
   const VaultGalleryScreen({
     super.key,
     required this.vaultService,
     required this.masterPassword,
+    this.pendingSharedMedia,
+    this.onClearSharedMedia,
+    this.driveService,
   });
 
   @override
@@ -52,6 +59,14 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   }
 
   void _initSharingIntent() {
+    if (widget.pendingSharedMedia != null && widget.pendingSharedMedia!.isNotEmpty) {
+      final shared = List<SharedMediaFile>.from(widget.pendingSharedMedia!);
+      widget.onClearSharedMedia?.call();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _handleSharedMedia(shared);
+      });
+    }
+
     _intentDataStreamSubscription = ReceiveSharingIntent.instance.getMediaStream().listen((List<SharedMediaFile> value) {
       if (value.isNotEmpty) {
         _handleSharedMedia(value);
@@ -86,7 +101,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error importing shared files: $e')),
+          SnackBar(content: Text('Error importing shared media: $e')),
         );
       }
     } finally {
@@ -381,6 +396,9 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final mode = await _showImportModeDialog('Import Entire Folder');
     if (mode == null) return;
 
+    final secSettings = widget.vaultService.securitySettingsService;
+    if (secSettings != null) secSettings.isIntentionalBackground = true;
+
     Map<String, dynamic> nativeResult = {};
     List<Map<String, dynamic>> folderFiles = [];
     try {
@@ -411,6 +429,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
         } catch (_) {}
       }
     }
+
+    if (secSettings != null) secSettings.isIntentionalBackground = false;
 
     final List<File> validFiles = [];
     final List<String?> contentUris = [];
@@ -452,25 +472,29 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     int currentProgress = 0;
     final isMoveMode = mode == 'move';
 
+    final progressStream = StreamController<double>();
+
     if (!mounted) return;
 
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          final progress = currentProgress / validFiles.length;
-          return AlertDialog(
-            backgroundColor: const Color(0xFF1E1E1E),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: Row(
-              children: [
-                const Icon(Icons.folder_zip, color: Color(0xFFFFD700)),
-                const SizedBox(width: 10),
-                Expanded(child: Text('Encrypting Into "$importedFolderName"...', overflow: TextOverflow.ellipsis)),
-              ],
-            ),
-            content: Column(
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            const Icon(Icons.folder_zip, color: Color(0xFFFFD700)),
+            const SizedBox(width: 10),
+            Expanded(child: Text('Encrypting Into "$importedFolderName"...', overflow: TextOverflow.ellipsis)),
+          ],
+        ),
+        content: StreamBuilder<double>(
+          stream: progressStream.stream,
+          initialData: 0.0,
+          builder: (context, snapshot) {
+            final progress = snapshot.data ?? 0.0;
+            return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 LinearProgressIndicator(
@@ -484,9 +508,9 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                   style: const TextStyle(color: Colors.white70),
                 ),
               ],
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
 
@@ -509,6 +533,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
           }
         }
 
+        await Future.delayed(const Duration(milliseconds: 10));
+
         await widget.vaultService.encryptAndStoreFile(
           inputFile: fileToEncrypt,
           password: widget.masterPassword,
@@ -527,11 +553,13 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
         }
 
         currentProgress++;
+        progressStream.add(currentProgress / validFiles.length);
       }
       try {
         await tempDir.delete(recursive: true);
       } catch (_) {}
     } finally {
+      progressStream.close();
       if (mounted) Navigator.of(context, rootNavigator: true).pop();
     }
 
@@ -547,11 +575,16 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final mode = await _showImportModeDialog('Import Mode');
     if (mode == null) return;
 
+    final secSettings = widget.vaultService.securitySettingsService;
+    if (secSettings != null) secSettings.isIntentionalBackground = true;
+
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         type: FileType.any,
       );
+
+      if (secSettings != null) secSettings.isIntentionalBackground = false;
 
       if (result != null && result.files.isNotEmpty) {
         final totalFiles = result.files.length;
@@ -646,44 +679,18 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       return;
     }
 
-    try {
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))),
-      );
+    final filtered = _filteredFiles;
+    final initialIndex = filtered.indexOf(vaultFile);
 
-      final tempFile = await widget.vaultService.decryptForViewing(
-        vaultFile: vaultFile,
-        password: widget.masterPassword,
-      );
-
-      if (mounted) {
-        Navigator.of(context).pop();
-
-        await Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => FileViewerScreen(
-            tempFile: tempFile,
-            vaultFile: vaultFile,
-            vaultService: widget.vaultService,
-            masterPassword: widget.masterPassword,
-          ),
-        ));
-
-        await widget.vaultService.secureCleanup(tempFile);
-        await loadFiles();
-      }
-    } catch (e) {
-      if (mounted) {
-        Navigator.of(context).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Failed to decrypt. If restored from Cloud, ensure your Master Password matches the original device.'),
-            duration: Duration(seconds: 5),
-          ),
-        );
-      }
-    }
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => FileViewerScreen(
+        files: filtered,
+        initialIndex: initialIndex >= 0 ? initialIndex : 0,
+        vaultService: widget.vaultService,
+        masterPassword: widget.masterPassword,
+      ),
+    ));
+    await loadFiles();
   }
 
   void _toggleSelection(int? id) {
@@ -791,6 +798,20 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
           );
           exportedCount++;
         }
+      }
+    } catch (e) {
+      if (mounted) {
+        final errStr = e.toString().toLowerCase();
+        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('space');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              isDiskFull
+                  ? 'Insufficient phone storage space to export files.'
+                  : 'Failed to export: $e',
+            ),
+          ),
+        );
       }
     } finally {
       if (mounted) Navigator.pop(context);
@@ -911,7 +932,10 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                       await Navigator.push(
                         context,
                         MaterialPageRoute(
-                          builder: (_) => RecycleBinScreen(vaultService: widget.vaultService),
+                          builder: (_) => RecycleBinScreen(
+                            vaultService: widget.vaultService,
+                            driveService: widget.driveService,
+                          ),
                         ),
                       );
                       await loadFiles();
@@ -1034,146 +1058,144 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
             Expanded(
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)))
-                  : RefreshIndicator(
-                      onRefresh: loadFiles,
-                      color: const Color(0xFFFFD700),
-                      child: (_folders.isEmpty && filtered.isEmpty)
-                          ? ListView(
-                              children: [
-                                const SizedBox(height: 100),
-                                Center(
-                                  child: Text(
-                                    _files.isEmpty && _folders.isEmpty
-                                        ? 'This folder is empty.\nTap + to add files or create folders.'
-                                        : 'No matching items found.',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(color: Colors.white54),
-                                  ),
-                                ),
-                              ],
-                            )
-                          : GridView.builder(
-                              padding: const EdgeInsets.all(8),
-                              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: 3,
-                                crossAxisSpacing: 8,
-                                mainAxisSpacing: 8,
+                  : (_folders.isEmpty && filtered.isEmpty)
+                      ? ListView(
+                          children: [
+                            const SizedBox(height: 100),
+                            Center(
+                              child: Text(
+                                _files.isEmpty && _folders.isEmpty
+                                    ? 'This folder is empty.\nTap + to add files or create folders.'
+                                    : 'No matching items found.',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: Colors.white54),
                               ),
-                              itemCount: _folders.length + filtered.length,
-                              itemBuilder: (context, index) {
-                                if (index < _folders.length) {
-                                  final folder = _folders[index];
-                                  return InkWell(
-                                    onTap: () => _navigateToFolder(folder),
-                                    onLongPress: () {
-                                      showModalBottomSheet(
-                                        context: context,
-                                        backgroundColor: const Color(0xFF1E1E1E),
-                                        builder: (ctx) => SafeArea(
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              ListTile(
-                                                leading: const Icon(Icons.edit, color: Color(0xFFFFD700)),
-                                                title: const Text('Rename Folder'),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  _renameFolderDialog(folder);
-                                                },
-                                              ),
-                                              ListTile(
-                                                leading: const Icon(Icons.delete, color: Colors.redAccent),
-                                                title: const Text('Delete Folder'),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  _deleteFolderConfirm(folder);
-                                                },
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      );
-                                    },
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xFF2A2A2A),
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.5), width: 1.5),
-                                      ),
+                            ),
+                          ],
+                        )
+                      : GridView.builder(
+                          padding: const EdgeInsets.all(8),
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            crossAxisSpacing: 8,
+                            mainAxisSpacing: 8,
+                          ),
+                          itemCount: _folders.length + filtered.length,
+                          itemBuilder: (context, index) {
+                            if (index < _folders.length) {
+                              final folder = _folders[index];
+                              return InkWell(
+                                onTap: () => _navigateToFolder(folder),
+                                onLongPress: () {
+                                  showModalBottomSheet(
+                                    context: context,
+                                    backgroundColor: const Color(0xFF1E1E1E),
+                                    builder: (ctx) => SafeArea(
                                       child: Column(
-                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          const Icon(Icons.folder, color: Color(0xFFFFD700), size: 42),
-                                          const SizedBox(height: 6),
-                                          Padding(
-                                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                                            child: Text(
-                                              folder.name,
-                                              textAlign: TextAlign.center,
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                                            ),
+                                          ListTile(
+                                            leading: const Icon(Icons.edit, color: Color(0xFFFFD700)),
+                                            title: const Text('Rename Folder'),
+                                            onTap: () {
+                                              Navigator.pop(ctx);
+                                              _renameFolderDialog(folder);
+                                            },
+                                          ),
+                                          ListTile(
+                                            leading: const Icon(Icons.delete, color: Colors.redAccent),
+                                            title: const Text('Delete Folder'),
+                                            onTap: () {
+                                              Navigator.pop(ctx);
+                                              _deleteFolderConfirm(folder);
+                                            },
                                           ),
                                         ],
                                       ),
                                     ),
                                   );
-                                }
+                                },
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF2A2A2A),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.5), width: 1.5),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      const Icon(Icons.folder, color: Color(0xFFFFD700), size: 42),
+                                      const SizedBox(height: 6),
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                                        child: Text(
+                                          folder.name,
+                                          textAlign: TextAlign.center,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            }
 
-                                final file = filtered[index - _folders.length];
-                                final isSelected = _selectedIds.contains(file.id);
+                            final file = filtered[index - _folders.length];
+                            final isSelected = _selectedIds.contains(file.id);
 
-                                return InkWell(
-                                  onTap: () => _viewFile(file),
-                                  onLongPress: () => _toggleSelection(file.id),
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      color: Theme.of(context).colorScheme.surface,
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(
-                                        color: isSelected ? const Color(0xFFFFD700) : Colors.white12,
-                                        width: isSelected ? 2 : 1,
+                            return InkWell(
+                              onTap: () => _viewFile(file),
+                              onLongPress: () => _toggleSelection(file.id),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: Theme.of(context).colorScheme.surface,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: isSelected ? const Color(0xFFFFD700) : Colors.white12,
+                                    width: isSelected ? 2 : 1,
+                                  ),
+                                ),
+                                child: Stack(
+                                  children: [
+                                    Center(
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            _getCategoryIcon(file.category),
+                                            color: const Color(0xFFFFD700),
+                                            size: 38,
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                                            child: Text(
+                                              file.originalName,
+                                              textAlign: TextAlign.center,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(fontSize: 11),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
-                                    child: Stack(
-                                      children: [
-                                        Center(
-                                          child: Column(
-                                            mainAxisAlignment: MainAxisAlignment.center,
-                                            children: [
-                                              Icon(
-                                                _getCategoryIcon(file.category),
-                                                color: const Color(0xFFFFD700),
-                                                size: 38,
-                                              ),
-                                              const SizedBox(height: 6),
-                                              Padding(
-                                                padding: const EdgeInsets.symmetric(horizontal: 4),
-                                                child: Text(
-                                                  file.originalName,
-                                                  textAlign: TextAlign.center,
-                                                  maxLines: 2,
-                                                  overflow: TextOverflow.ellipsis,
-                                                  style: const TextStyle(fontSize: 11),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        if (isSelected)
-                                          const Positioned(
-                                            top: 6,
-                                            right: 6,
-                                            child: Icon(Icons.check_circle, color: Color(0xFFFFD700), size: 20),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
+                                    if (isSelected)
+                                      const Positioned(
+                                        top: 6,
+                                        right: 6,
+                                        child: Icon(Icons.check_circle, color: Color(0xFFFFD700), size: 20),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
             ),
           ],
         ),
@@ -1183,15 +1205,15 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
 }
 
 class FileViewerScreen extends StatefulWidget {
-  final File tempFile;
-  final VaultFile vaultFile;
+  final List<VaultFile> files;
+  final int initialIndex;
   final VaultService vaultService;
   final String masterPassword;
 
   const FileViewerScreen({
     super.key,
-    required this.tempFile,
-    required this.vaultFile,
+    required this.files,
+    required this.initialIndex,
     required this.vaultService,
     required this.masterPassword,
   });
@@ -1201,36 +1223,38 @@ class FileViewerScreen extends StatefulWidget {
 }
 
 class _FileViewerScreenState extends State<FileViewerScreen> {
-  VideoPlayerController? _videoController;
-  bool _isVideoInitialized = false;
+  late PageController _pageController;
+  late int _currentIndex;
+  late List<VaultFile> _currentFiles;
 
   @override
   void initState() {
     super.initState();
-    if (widget.vaultFile.category == VaultFileCategory.video) {
-      _initVideoPlayer();
-    }
-  }
-
-  Future<void> _initVideoPlayer() async {
-    _videoController = VideoPlayerController.file(widget.tempFile);
-    await _videoController!.initialize();
-    setState(() => _isVideoInitialized = true);
-    _videoController!.play();
+    _currentFiles = List.from(widget.files);
+    _currentIndex = widget.initialIndex;
+    _pageController = PageController(initialPage: _currentIndex);
   }
 
   @override
   void dispose() {
-    _videoController?.dispose();
+    _pageController.dispose();
     super.dispose();
   }
 
-  Future<void> _exportToPublicGallery() async {
+  Future<void> _exportCurrentToPublicGallery() async {
+    if (_currentFiles.isEmpty) return;
+    final vaultFile = _currentFiles[_currentIndex];
     try {
+      final secSettings = widget.vaultService.securitySettingsService;
+      if (secSettings != null) secSettings.isIntentionalBackground = true;
+
       await widget.vaultService.exportToGallery(
-        vaultFile: widget.vaultFile,
+        vaultFile: vaultFile,
         password: widget.masterPassword,
       );
+
+      if (secSettings != null) secSettings.isIntentionalBackground = false;
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Exported file to device Downloads/Gallery!')),
@@ -1238,16 +1262,174 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
       }
     } catch (e) {
       if (mounted) {
+        final errStr = e.toString().toLowerCase();
+        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('space');
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to export: $e')),
+          SnackBar(
+            content: Text(
+              isDiskFull
+                  ? 'Insufficient phone storage space to export files.'
+                  : 'Failed to export: $e',
+            ),
+          ),
         );
       }
     }
   }
 
-  Future<void> _openWithSystemApp() async {
+  Future<void> _moveCurrentToTrash() async {
+    if (_currentFiles.isEmpty) return;
+    final vaultFile = _currentFiles[_currentIndex];
+    await widget.vaultService.softDeleteFile(vaultFile);
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Moved to Recycle Bin')),
+      );
+      setState(() {
+        _currentFiles.removeAt(_currentIndex);
+        if (_currentFiles.isEmpty) {
+          Navigator.pop(context);
+        } else {
+          if (_currentIndex >= _currentFiles.length) {
+            _currentIndex = _currentFiles.length - 1;
+          }
+          _pageController.jumpToPage(_currentIndex);
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_currentFiles.isEmpty) return const Scaffold(backgroundColor: Colors.black);
+    final vaultFile = _currentFiles[_currentIndex];
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: Text(vaultFile.originalName, style: const TextStyle(fontSize: 16)),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.download_outlined, color: Color(0xFFFFD700)),
+            tooltip: 'Export to Device',
+            onPressed: _exportCurrentToPublicGallery,
+          ),
+          IconButton(
+            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+            tooltip: 'Move to Trash',
+            onPressed: _moveCurrentToTrash,
+          ),
+        ],
+      ),
+      body: PageView.builder(
+        controller: _pageController,
+        onPageChanged: (index) {
+          setState(() {
+            _currentIndex = index;
+          });
+        },
+        itemCount: _currentFiles.length,
+        itemBuilder: (context, index) {
+          return _FileViewerItem(
+            vaultFile: _currentFiles[index],
+            vaultService: widget.vaultService,
+            masterPassword: widget.masterPassword,
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FileViewerItem extends StatefulWidget {
+  final VaultFile vaultFile;
+  final VaultService vaultService;
+  final String masterPassword;
+
+  const _FileViewerItem({
+    required this.vaultFile,
+    required this.vaultService,
+    required this.masterPassword,
+  });
+
+  @override
+  State<_FileViewerItem> createState() => _FileViewerItemState();
+}
+
+class _FileViewerItemState extends State<_FileViewerItem> {
+  File? _tempFile;
+  VideoPlayerController? _videoController;
+  bool _isVideoInitialized = false;
+  bool _isError = false;
+  String _errorMessage = 'Failed to decrypt file';
+
+  @override
+  void initState() {
+    super.initState();
+    _decryptAndLoad();
+  }
+
+  Future<void> _decryptAndLoad() async {
     try {
-      await OpenFilex.open(widget.tempFile.path);
+      final tempFile = await widget.vaultService.decryptForViewing(
+        vaultFile: widget.vaultFile,
+        password: widget.masterPassword,
+      );
+      if (mounted) {
+        setState(() {
+          _tempFile = tempFile;
+        });
+        if (widget.vaultFile.category == VaultFileCategory.video) {
+          _initVideoPlayer();
+        }
+      } else {
+        await widget.vaultService.secureCleanup(tempFile);
+      }
+    } catch (e) {
+      if (mounted) {
+        final errStr = e.toString().toLowerCase();
+        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('space');
+        setState(() {
+          _isError = true;
+          _errorMessage = isDiskFull
+              ? 'Insufficient phone storage space to decrypt this file.'
+              : 'Failed to decrypt. Ensure Master Password matches the original device.';
+        });
+      }
+    }
+  }
+
+  Future<void> _initVideoPlayer() async {
+    if (_tempFile == null) return;
+    _videoController = VideoPlayerController.file(_tempFile!);
+    await _videoController!.initialize();
+    if (mounted) {
+      setState(() => _isVideoInitialized = true);
+      _videoController!.play();
+    }
+  }
+
+  @override
+  void dispose() {
+    _videoController?.dispose();
+    if (_tempFile != null) {
+      widget.vaultService.secureCleanup(_tempFile!);
+    }
+    super.dispose();
+  }
+
+  Future<void> _openWithSystemApp() async {
+    if (_tempFile == null) return;
+    try {
+      final secSettings = widget.vaultService.securitySettingsService;
+      if (secSettings != null) secSettings.isIntentionalBackground = true;
+
+      await OpenFilex.open(_tempFile!.path);
+
+      if (secSettings != null) secSettings.isIntentionalBackground = false;
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1257,109 +1439,103 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
     }
   }
 
-  Future<void> _moveToTrash() async {
-    await widget.vaultService.softDeleteFile(widget.vaultFile);
-    if (mounted) {
-      Navigator.pop(context); // Close viewer
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Moved to Recycle Bin')),
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
+    if (_isError) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.error_outline, size: 64, color: Colors.redAccent),
+              const SizedBox(height: 16),
+              Text(
+                _errorMessage,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_tempFile == null) {
+      return const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)));
+    }
+
     final category = widget.vaultFile.category;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: Text(widget.vaultFile.originalName),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.download_outlined, color: Color(0xFFFFD700)),
-            tooltip: 'Export to Device',
-            onPressed: _exportToPublicGallery,
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-            tooltip: 'Move to Trash',
-            onPressed: _moveToTrash,
-          ),
-        ],
-      ),
-      body: Center(
-        child: category == VaultFileCategory.image
-            ? Image.file(widget.tempFile)
-            : category == VaultFileCategory.video
-                ? _isVideoInitialized
-                    ? AspectRatio(
-                        aspectRatio: _videoController!.value.aspectRatio,
-                        child: Stack(
-                          alignment: Alignment.bottomCenter,
-                          children: [
-                            VideoPlayer(_videoController!),
-                            VideoProgressIndicator(_videoController!, allowScrubbing: true),
-                            Align(
-                              alignment: Alignment.center,
-                              child: IconButton(
-                                iconSize: 64,
-                                icon: Icon(
-                                  _videoController!.value.isPlaying ? Icons.pause_circle : Icons.play_circle,
-                                  color: Colors.white70,
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    _videoController!.value.isPlaying
-                                        ? _videoController!.pause()
-                                        : _videoController!.play();
-                                  });
-                                },
-                              ),
-                            ),
-                          ],
+    if (category == VaultFileCategory.image) {
+      return InteractiveViewer(
+        child: Center(child: Image.file(_tempFile!)),
+      );
+    } else if (category == VaultFileCategory.video) {
+      return Center(
+        child: _isVideoInitialized
+            ? AspectRatio(
+                aspectRatio: _videoController!.value.aspectRatio,
+                child: Stack(
+                  alignment: Alignment.bottomCenter,
+                  children: [
+                    VideoPlayer(_videoController!),
+                    VideoProgressIndicator(_videoController!, allowScrubbing: true),
+                    Align(
+                      alignment: Alignment.center,
+                      child: IconButton(
+                        iconSize: 64,
+                        icon: Icon(
+                          _videoController!.value.isPlaying ? Icons.pause_circle : Icons.play_circle,
+                          color: Colors.white70,
                         ),
-                      )
-                    : const CircularProgressIndicator(color: Color(0xFFFFD700))
-                : Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        category == VaultFileCategory.document
-                            ? Icons.description
-                            : category == VaultFileCategory.audio
-                                ? Icons.audiotrack
-                                : Icons.insert_drive_file,
-                        size: 96,
-                        color: const Color(0xFFFFD700),
+                        onPressed: () {
+                          setState(() {
+                            _videoController!.value.isPlaying ? _videoController!.pause() : _videoController!.play();
+                          });
+                        },
                       ),
-                      const SizedBox(height: 16),
-                      Text(
-                        widget.vaultFile.originalName,
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Size: ${(widget.vaultFile.size / 1024).toStringAsFixed(1)} KB',
-                        style: const TextStyle(color: Colors.white60),
-                      ),
-                      const SizedBox(height: 32),
-                      ElevatedButton.icon(
-                        icon: const Icon(Icons.open_in_new, color: Colors.black),
-                        label: const Text('Open / Preview File'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFFFFD700),
-                          foregroundColor: Colors.black,
-                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                        ),
-                        onPressed: _openWithSystemApp,
-                      ),
-                    ],
-                  ),
-      ),
-    );
+                    ),
+                  ],
+                ),
+              )
+            : const CircularProgressIndicator(color: Color(0xFFFFD700)),
+      );
+    } else {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              category == VaultFileCategory.document ? Icons.description : (category == VaultFileCategory.audio ? Icons.audiotrack : Icons.insert_drive_file),
+              size: 96,
+              color: const Color(0xFFFFD700),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              widget.vaultFile.originalName,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Size: ${(widget.vaultFile.size / 1024).toStringAsFixed(1)} KB',
+              style: const TextStyle(color: Colors.white60),
+            ),
+            const SizedBox(height: 32),
+            ElevatedButton.icon(
+              icon: const Icon(Icons.open_in_new, color: Colors.black),
+              label: const Text('Open / Preview File'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFFFD700),
+                foregroundColor: Colors.black,
+                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: _openWithSystemApp,
+            ),
+          ],
+        ),
+      );
+    }
   }
 }

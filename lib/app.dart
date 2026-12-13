@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:sodium_libs/sodium_libs_sumo.dart';
 
 import 'features/auth/auth_service.dart';
@@ -17,7 +19,7 @@ class VeilVaultApp extends StatefulWidget {
   State<VeilVaultApp> createState() => _VeilVaultAppState();
 }
 
-class _VeilVaultAppState extends State<VeilVaultApp> {
+class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver {
   VaultService? _vaultService;
   AuthService? _authService;
   DriveService? _driveService;
@@ -25,29 +27,68 @@ class _VeilVaultAppState extends State<VeilVaultApp> {
   String? _masterPassword;
   bool _isInit = false;
 
+  List<SharedMediaFile> _pendingSharedMedia = [];
+  StreamSubscription? _intentSubscription;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initSharingIntent();
     _initializeServices();
   }
 
+  void _initSharingIntent() {
+    _intentSubscription = ReceiveSharingIntent.instance.getMediaStream().listen((List<SharedMediaFile> value) {
+      if (value.isNotEmpty) {
+        setState(() => _pendingSharedMedia = value);
+      }
+    });
+
+    ReceiveSharingIntent.instance.getInitialMedia().then((List<SharedMediaFile> value) {
+      if (value.isNotEmpty) {
+        setState(() => _pendingSharedMedia = value);
+      }
+    });
+  }
+
+  void _clearPendingSharedMedia() {
+    setState(() {
+      _pendingSharedMedia = [];
+    });
+  }
+
+  @override
+  void dispose() {
+    _intentSubscription?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) async {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      if (_securitySettingsService != null && _masterPassword != null) {
+        if (!_securitySettingsService!.isIntentionalBackground) {
+          final autoLock = await _securitySettingsService!.isAutoLockEnabled();
+          if (autoLock) {
+            _lockVault();
+          }
+        }
+      }
+    }
+  }
+
   Future<void> _initializeServices() async {
-    // 1. Initialize Libsodium Sumo
     final sodium = await SodiumSumoInit.init();
 
-    // 2. Initialize Services
     final encryptor = FileEncryptor(sodium);
     final repo = VaultRepository();
     final secSettings = SecuritySettingsService();
-    final vaultServ = VaultService(encryptor, repo);
+    final vaultServ = VaultService(encryptor, repo, securitySettingsService: secSettings);
 
-    // 3. Clean up any leftover decrypted temp files from a previous app crash
     await repo.wipeAllTempDecryptedFiles();
-
-    // 4. Auto-purge Recycle Bin items older than 30 days
     await vaultServ.autoPurgeOldTrash();
-
-    // 5. Apply FLAG_SECURE on launch based on user preference
     await secSettings.applyInitialSecuritySettings();
 
     setState(() {
@@ -102,6 +143,8 @@ class _VeilVaultAppState extends State<VeilVaultApp> {
                 securitySettingsService: _securitySettingsService!,
                 masterPassword: _masterPassword!,
                 onLockVault: _lockVault,
+                pendingSharedMedia: _pendingSharedMedia,
+                onClearSharedMedia: _clearPendingSharedMedia,
               ),
     );
   }
