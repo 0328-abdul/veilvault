@@ -189,6 +189,30 @@ class VaultRepository {
     }
   }
 
+  Future<Map<String, dynamic>> getDecryptedCacheStats() async {
+    final tempPath = await tempDecryptedDirectoryPath;
+    final tempDir = Directory(tempPath);
+    int fileCount = 0;
+    int totalBytes = 0;
+
+    if (await tempDir.exists()) {
+      try {
+        final files = tempDir.listSync();
+        for (var file in files) {
+          if (file is File) {
+            fileCount++;
+            totalBytes += file.lengthSync();
+          }
+        }
+      } catch (_) {}
+    }
+
+    return {
+      'count': fileCount,
+      'bytes': totalBytes,
+    };
+  }
+
   Future<void> wipeAllTempDecryptedFiles() async {
     final tempPath = await tempDecryptedDirectoryPath;
     final tempDir = Directory(tempPath);

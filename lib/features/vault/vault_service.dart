@@ -258,6 +258,10 @@ class VaultService {
     await _repository.secureDeleteTempFile(tempFile);
   }
 
+  Future<Map<String, dynamic>> getDecryptedCacheStats() async {
+    return await _repository.getDecryptedCacheStats();
+  }
+
   Future<List<VaultFile>> getLocalGallery() async {
     return await _repository.getAllFiles();
   }

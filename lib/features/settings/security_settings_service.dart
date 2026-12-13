@@ -5,6 +5,8 @@ class SecuritySettingsService {
   static const _channel = MethodChannel('com.example.veilvault/security');
   static const String _keyFlagSecureEnabled = 'flag_secure_enabled';
   static const String _keyAutoLockEnabled = 'auto_lock_enabled';
+  static const String _keyShowWipeCloudData = 'show_wipe_cloud_data';
+  static const String _keyShowCacheStats = 'show_cache_stats';
 
   final FlutterSecureStorage _storage;
 
@@ -46,5 +48,25 @@ class SecuritySettingsService {
 
   Future<void> setAutoLock(bool enable) async {
     await _storage.write(key: _keyAutoLockEnabled, value: enable ? 'true' : 'false');
+  }
+
+  Future<bool> isWipeCloudDataVisible() async {
+    final value = await _storage.read(key: _keyShowWipeCloudData);
+    if (value == null) return true; // Default to visible
+    return value == 'true';
+  }
+
+  Future<void> setWipeCloudDataVisible(bool enable) async {
+    await _storage.write(key: _keyShowWipeCloudData, value: enable ? 'true' : 'false');
+  }
+
+  Future<bool> isCacheStatsVisible() async {
+    final value = await _storage.read(key: _keyShowCacheStats);
+    if (value == null) return true; // Default to visible
+    return value == 'true';
+  }
+
+  Future<void> setCacheStatsVisible(bool enable) async {
+    await _storage.write(key: _keyShowCacheStats, value: enable ? 'true' : 'false');
   }
 }

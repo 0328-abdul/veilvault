@@ -65,6 +65,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         securitySettingsService: widget.securitySettingsService,
         masterPassword: widget.masterPassword,
         onLockVault: widget.onLockVault,
+        vaultService: widget.vaultService,
       ),
     ];
 

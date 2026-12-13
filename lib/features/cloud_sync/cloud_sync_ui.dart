@@ -25,6 +25,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   bool _isLoading = false;
   bool _isSelectionMode = false;
   bool _hasDatabaseBackup = false;
+  bool _showWipeCloudButton = true;
   double _totalStorageBytes = 0.0;
   String? _statusMessage;
 
@@ -85,10 +86,17 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         }
       }
 
+      final secSettings = widget.vaultService.securitySettingsService;
+      bool showWipe = true;
+      if (secSettings != null) {
+        showWipe = await secSettings.isWipeCloudDataVisible();
+      }
+
       setState(() {
         _hasDatabaseBackup = hasDb;
         _cloudFiles = blobsOnly;
         _totalStorageBytes = bytes;
+        _showWipeCloudButton = showWipe;
         _selectedIds.clear();
         _isSelectionMode = false;
         _statusMessage = null;
@@ -791,11 +799,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                     icon: const Icon(Icons.logout, size: 18, color: Colors.white60),
                     label: const Text('Disconnect Account', style: TextStyle(color: Colors.white60, fontSize: 12)),
                   ),
-                  TextButton.icon(
-                    onPressed: _isLoading ? null : _wipeAllCloudDataConfirm,
-                    icon: const Icon(Icons.delete_forever, size: 18, color: Colors.redAccent),
-                    label: const Text('Wipe Cloud Data', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
-                  ),
+                  if (_showWipeCloudButton)
+                    TextButton.icon(
+                      onPressed: _isLoading ? null : _wipeAllCloudDataConfirm,
+                      icon: const Icon(Icons.delete_forever, size: 18, color: Colors.redAccent),
+                      label: const Text('Wipe Cloud Data', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                    ),
                 ],
               ),
             ],
