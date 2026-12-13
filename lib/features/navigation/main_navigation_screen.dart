@@ -37,11 +37,14 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _currentIndex = 0;
   final GlobalKey<VaultGalleryScreenState> _vaultKey = GlobalKey<VaultGalleryScreenState>();
+  final GlobalKey<CloudSyncScreenState> _cloudKey = GlobalKey<CloudSyncScreenState>();
 
   void _onTabTapped(int index) {
     setState(() => _currentIndex = index);
     if (index == 0) {
       _vaultKey.currentState?.loadFiles();
+    } else if (index == 1) {
+      _cloudKey.currentState?.refreshSettings();
     }
   }
 
@@ -57,6 +60,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         driveService: widget.driveService,
       ),
       CloudSyncScreen(
+        key: _cloudKey,
         driveService: widget.driveService,
         vaultService: widget.vaultService,
       ),

@@ -16,10 +16,10 @@ class CloudSyncScreen extends StatefulWidget {
   });
 
   @override
-  State<CloudSyncScreen> createState() => _CloudSyncScreenState();
+  State<CloudSyncScreen> createState() => CloudSyncScreenState();
 }
 
-class _CloudSyncScreenState extends State<CloudSyncScreen> {
+class CloudSyncScreenState extends State<CloudSyncScreen> {
   List<drive.File> _cloudFiles = [];
   final Set<String> _selectedIds = {};
   bool _isLoading = false;
@@ -32,7 +32,20 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   @override
   void initState() {
     super.initState();
+    refreshSettings();
     _initDriveSession();
+  }
+
+  Future<void> refreshSettings() async {
+    final secSettings = widget.vaultService.securitySettingsService;
+    if (secSettings != null) {
+      final showWipe = await secSettings.isWipeCloudDataVisible();
+      if (mounted) {
+        setState(() {
+          _showWipeCloudButton = showWipe;
+        });
+      }
+    }
   }
 
   Future<void> _initDriveSession() async {
