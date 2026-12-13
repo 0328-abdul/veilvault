@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:sodium_libs/sodium_libs_sumo.dart';
@@ -20,10 +21,11 @@ class FileEncryptor {
     // 1. Generate a secure random salt
     final salt = sodium.randombytes.buf(saltBytes);
 
-    // 2. Derive encryption key using Argon2id
+    // 2. Derive encryption key using Argon2id with UTF-8 byte encoding
+    final passwordBytes = utf8.encode(password);
     final key = sodium.crypto.pwhash(
       outLen: sodium.crypto.secretStream.keyBytes,
-      password: Int8List.fromList(password.codeUnits),
+      password: Int8List.fromList(passwordBytes),
       salt: salt,
       opsLimit: sodium.crypto.pwhash.opsLimitInteractive,
       memLimit: sodium.crypto.pwhash.memLimitInteractive,
@@ -34,7 +36,7 @@ class FileEncryptor {
     outSink.add([version]); // Version (1 byte)
     outSink.add(salt);      // Salt (16 bytes)
 
-    // 3. Encrypt file stream (pushChunked emits header first automatically)
+    // 3. Encrypt file stream
     final cipherStream = sodium.crypto.secretStream.pushChunked(
       messageStream: inputFile.openRead(),
       key: key,
@@ -70,10 +72,11 @@ class FileEncryptor {
       await randAccess.close();
     }
 
-    // 3. Derive Key
+    // 3. Derive Key with UTF-8 byte encoding
+    final passwordBytes = utf8.encode(password);
     final key = sodium.crypto.pwhash(
       outLen: sodium.crypto.secretStream.keyBytes,
-      password: Int8List.fromList(password.codeUnits),
+      password: Int8List.fromList(passwordBytes),
       salt: salt,
       opsLimit: sodium.crypto.pwhash.opsLimitInteractive,
       memLimit: sodium.crypto.pwhash.memLimitInteractive,

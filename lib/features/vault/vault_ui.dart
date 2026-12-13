@@ -701,7 +701,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   }
 
   Future<void> _batchMoveToTrash() async {
-    for (var file in _files) {
+    final allActive = await widget.vaultService.getAllActiveFiles();
+    for (var file in allActive) {
       if (file.id != null && _selectedIds.contains(file.id)) {
         await widget.vaultService.softDeleteFile(file);
       }
@@ -723,7 +724,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     );
 
     try {
-      for (var file in _files) {
+      final allActive = await widget.vaultService.getAllActiveFiles();
+      for (var file in allActive) {
         if (file.id != null && _selectedIds.contains(file.id)) {
           await widget.vaultService.exportToGallery(
             vaultFile: file,

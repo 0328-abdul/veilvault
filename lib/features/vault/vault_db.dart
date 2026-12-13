@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     return result.map((json) => VaultFolder.fromMap(json)).toList();
   }
 
+  Future<List<VaultFolder>> readTrashFolders() async {
+    final db = await instance.database;
+    final result = await db.query(
+      'vault_folders',
+      where: 'isDeleted = 1',
+      orderBy: 'name ASC',
+    );
+    return result.map((json) => VaultFolder.fromMap(json)).toList();
+  }
+
   Future<int> renameFolder(int id, String newName) async {
     final db = await instance.database;
     return await db.update(
@@ -150,6 +160,38 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     }
 
     return 1;
+  }
+
+  Future<void> restoreFolderFromTrash(int folderId) async {
+    final db = await instance.database;
+    await db.update(
+      'vault_folders',
+      {'isDeleted': 0},
+      where: 'id = ?',
+      whereArgs: [folderId],
+    );
+
+    await db.update(
+      'vault_files',
+      {
+        'isDeleted': 0,
+        'deletedAt': null,
+      },
+      where: 'folderId = ?',
+      whereArgs: [folderId],
+    );
+
+    final subfolders = await db.query(
+      'vault_folders',
+      columns: ['id'],
+      where: 'parentId = ? AND isDeleted = 1',
+      whereArgs: [folderId],
+    );
+
+    for (var sub in subfolders) {
+      final subId = sub['id'] as int;
+      await restoreFolderFromTrash(subId);
+    }
   }
 
   // --- File Operations ---
@@ -238,11 +280,25 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
   Future<int> restoreFromTrash(int id) async {
     final db = await instance.database;
+    final fileRows = await db.query('vault_files', columns: ['folderId'], where: 'id = ?', whereArgs: [id]);
+    int? folderId;
+    if (fileRows.isNotEmpty) {
+      folderId = fileRows.first['folderId'] as int?;
+    }
+
+    if (folderId != null) {
+      final folderRows = await db.query('vault_folders', columns: ['isDeleted'], where: 'id = ?', whereArgs: [folderId]);
+      if (folderRows.isNotEmpty && folderRows.first['isDeleted'] == 1) {
+        folderId = null; // Parent folder is in Trash -> Restore to Root Vault
+      }
+    }
+
     return await db.update(
       'vault_files',
       {
         'isDeleted': 0,
         'deletedAt': null,
+        'folderId': folderId,
       },
       where: 'id = ?',
       whereArgs: [id],
@@ -256,6 +312,21 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       where: 'id = ?',
       whereArgs: [id],
     );
+  }
+
+  Future<int> deleteFolderPermanently(int folderId) async {
+    final db = await instance.database;
+    // Delete files in folder first
+    final files = await db.query('vault_files', columns: ['id'], where: 'folderId = ?', whereArgs: [folderId]);
+    for (var f in files) {
+      await deletePermanently(f['id'] as int);
+    }
+    // Delete subfolders
+    final subs = await db.query('vault_folders', columns: ['id'], where: 'parentId = ?', whereArgs: [folderId]);
+    for (var s in subs) {
+      await deleteFolderPermanently(s['id'] as int);
+    }
+    return await db.delete('vault_folders', where: 'id = ?', whereArgs: [folderId]);
   }
 
   Future<void> close() async {

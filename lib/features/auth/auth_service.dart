@@ -30,11 +30,12 @@ class AuthService {
   /// Sets up the initial master password for a new vault.
   Future<void> setupMasterPassword(String password) async {
     final salt = _sodium.randombytes.buf(16);
+    final passwordBytes = utf8.encode(password);
 
-    // Derive key using Argon2id
+    // Derive key using Argon2id with UTF-8 byte encoding
     final masterKey = _sodium.crypto.pwhash(
       outLen: 32,
-      password: Int8List.fromList(password.codeUnits),
+      password: Int8List.fromList(passwordBytes),
       salt: salt,
       opsLimit: _sodium.crypto.pwhash.opsLimitInteractive,
       memLimit: _sodium.crypto.pwhash.memLimitInteractive,
@@ -72,10 +73,11 @@ class AuthService {
     final data = jsonDecode(rawData) as Map<String, dynamic>;
     final salt = base64Decode(data['salt'] as String);
     final storedHash = data['hash'] as String;
+    final passwordBytes = utf8.encode(password);
 
     final derivedKey = _sodium.crypto.pwhash(
       outLen: 32,
-      password: Int8List.fromList(password.codeUnits),
+      password: Int8List.fromList(passwordBytes),
       salt: salt,
       opsLimit: _sodium.crypto.pwhash.opsLimitInteractive,
       memLimit: _sodium.crypto.pwhash.memLimitInteractive,

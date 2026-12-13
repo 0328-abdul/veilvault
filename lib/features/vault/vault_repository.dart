@@ -73,12 +73,32 @@ class VaultRepository {
     return await _db.readActiveFolders(parentId: parentId);
   }
 
+  Future<List<VaultFolder>> getTrashFolders() async {
+    return await _db.readTrashFolders();
+  }
+
   Future<void> renameFolder(int id, String newName) async {
     await _db.renameFolder(id, newName);
   }
 
   Future<void> deleteFolder(int id) async {
     await _db.softDeleteFolder(id);
+  }
+
+  Future<void> restoreFolderFromTrash(VaultFolder folder) async {
+    if (folder.id != null) {
+      await _db.restoreFolderFromTrash(folder.id!);
+    }
+  }
+
+  Future<void> deleteFolderPermanently(VaultFolder folder) async {
+    if (folder.id != null) {
+      final files = await _db.readActiveFiles(folderId: folder.id);
+      for (var f in files) {
+        await deleteFilePermanently(f);
+      }
+      await _db.deleteFolderPermanently(folder.id!);
+    }
   }
 
   Future<void> moveFileToFolder(int fileId, int? folderId) async {

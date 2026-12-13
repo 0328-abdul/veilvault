@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../models/vault_file.dart';
+import '../../models/vault_folder.dart';
 import 'vault_service.dart';
 
 class RecycleBinScreen extends StatefulWidget {
@@ -15,6 +16,7 @@ class RecycleBinScreen extends StatefulWidget {
 }
 
 class _RecycleBinScreenState extends State<RecycleBinScreen> {
+  List<VaultFolder> _trashFolders = [];
   List<VaultFile> _trashFiles = [];
   final Set<int> _selectedIds = {};
   bool _isLoading = true;
@@ -28,8 +30,10 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
 
   Future<void> _loadTrash() async {
     setState(() => _isLoading = true);
+    final folders = await widget.vaultService.getTrashFolders();
     final files = await widget.vaultService.getTrashGallery();
     setState(() {
+      _trashFolders = folders;
       _trashFiles = files;
       _isLoading = false;
       _selectedIds.clear();
@@ -83,16 +87,17 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Delete Permanently?'),
         content: Text('Are you sure you want to permanently delete ${_selectedIds.length} file(s)? This action cannot be undone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
           ),
-          TextButton(
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
             child: const Text('Delete All'),
           ),
         ],
@@ -105,6 +110,43 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
           await widget.vaultService.deletePermanently(file);
         }
       }
+      await _loadTrash();
+    }
+  }
+
+  Future<void> _restoreFolder(VaultFolder folder) async {
+    await widget.vaultService.restoreFolderFromTrash(folder);
+    await _loadTrash();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Restored folder "${folder.name}" & all contents to Vault')),
+      );
+    }
+  }
+
+  Future<void> _deleteFolderPermanently(VaultFolder folder) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        title: Text('Permanently Delete "${folder.name}"?'),
+        content: const Text('This will permanently delete this folder and ALL encrypted files inside it. Cannot be undone.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete Permanently'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      await widget.vaultService.deleteFolderPermanently(folder);
       await _loadTrash();
     }
   }
@@ -123,16 +165,17 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Delete Permanently?'),
         content: Text('Are you sure you want to permanently delete "${file.originalName}"? This action cannot be undone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
           ),
-          TextButton(
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
             child: const Text('Delete'),
           ),
         ],
@@ -142,6 +185,21 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     if (confirmed == true) {
       await widget.vaultService.deletePermanently(file);
       await _loadTrash();
+    }
+  }
+
+  IconData _getCategoryIcon(VaultFileCategory cat) {
+    switch (cat) {
+      case VaultFileCategory.image:
+        return Icons.image;
+      case VaultFileCategory.video:
+        return Icons.videocam;
+      case VaultFileCategory.document:
+        return Icons.description;
+      case VaultFileCategory.audio:
+        return Icons.audiotrack;
+      case VaultFileCategory.other:
+        return Icons.insert_drive_file;
     }
   }
 
@@ -186,71 +244,121 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)))
-          : _trashFiles.isEmpty
+          : (_trashFolders.isEmpty && _trashFiles.isEmpty)
               ? const Center(
                   child: Text(
                     'Recycle Bin is empty.',
                     style: TextStyle(color: Colors.white54),
                   ),
                 )
-              : ListView.builder(
+              : ListView(
                   padding: const EdgeInsets.all(12),
-                  itemCount: _trashFiles.length,
-                  itemBuilder: (context, index) {
-                    final file = _trashFiles[index];
-                    final isSelected = _selectedIds.contains(file.id);
+                  children: [
+                    if (_trashFolders.isNotEmpty) ...[
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8.0),
+                        child: Text(
+                          'Deleted Folders',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFFFD700)),
+                        ),
+                      ),
+                      ..._trashFolders.map((folder) {
+                        return Card(
+                          color: const Color(0xFF2A2A2A),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: const BorderSide(color: Color(0xFFFFD700), width: 1),
+                          ),
+                          margin: const EdgeInsets.only(bottom: 8),
+                          child: ListTile(
+                            leading: const Icon(Icons.folder, color: Color(0xFFFFD700), size: 36),
+                            title: Text(folder.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                            subtitle: const Text('Folder in Recycle Bin', style: TextStyle(fontSize: 12, color: Colors.white54)),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
+                                  tooltip: 'Restore Folder & Contents',
+                                  onPressed: () => _restoreFolder(folder),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                                  tooltip: 'Delete Folder Permanently',
+                                  onPressed: () => _deleteFolderPermanently(folder),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                      const SizedBox(height: 12),
+                    ],
+                    if (_trashFiles.isNotEmpty) ...[
+                      if (_trashFolders.isNotEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8.0),
+                          child: Text(
+                            'Deleted Files',
+                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white70),
+                          ),
+                        ),
+                      ..._trashFiles.map((file) {
+                        final isSelected = _selectedIds.contains(file.id);
 
-                    return Card(
-                      color: isSelected ? const Color(0xFF2A2A2A) : Theme.of(context).colorScheme.surface,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        side: BorderSide(
-                          color: isSelected ? const Color(0xFFFFD700) : Colors.transparent,
-                          width: 1.5,
-                        ),
-                      ),
-                      margin: const EdgeInsets.only(bottom: 8),
-                      child: ListTile(
-                        onLongPress: () => _toggleSelection(file.id),
-                        onTap: () {
-                          if (_isSelectionMode) {
-                            _toggleSelection(file.id);
-                          }
-                        },
-                        leading: Icon(
-                          file.isVideo ? Icons.videocam : Icons.image,
-                          color: const Color(0xFFFFD700),
-                        ),
-                        title: Text(file.originalName),
-                        subtitle: Text(
-                          'Deleted: ${file.deletedAt != null ? file.deletedAt.toString().split('.')[0] : 'Recently'}',
-                          style: const TextStyle(fontSize: 12, color: Colors.white54),
-                        ),
-                        trailing: _isSelectionMode
-                            ? Checkbox(
-                                value: isSelected,
-                                activeColor: const Color(0xFFFFD700),
-                                checkColor: Colors.black,
-                                onChanged: (_) => _toggleSelection(file.id),
-                              )
-                            : Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
-                                    tooltip: 'Restore to Vault',
-                                    onPressed: () => _restoreFile(file),
+                        return Card(
+                          color: isSelected ? const Color(0xFF2A2A2A) : Theme.of(context).colorScheme.surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(
+                              color: isSelected ? const Color(0xFFFFD700) : Colors.transparent,
+                              width: 1.5,
+                            ),
+                          ),
+                          margin: const EdgeInsets.only(bottom: 8),
+                          child: ListTile(
+                            onLongPress: () => _toggleSelection(file.id),
+                            onTap: () {
+                              if (_isSelectionMode) {
+                                _toggleSelection(file.id);
+                              }
+                            },
+                            leading: Icon(
+                              _getCategoryIcon(file.category),
+                              color: const Color(0xFFFFD700),
+                            ),
+                            title: Text(file.originalName),
+                            subtitle: Text(
+                              'Deleted: ${file.deletedAt != null ? file.deletedAt.toString().split('.')[0] : 'Recently'}',
+                              style: const TextStyle(fontSize: 12, color: Colors.white54),
+                            ),
+                            trailing: _isSelectionMode
+                                ? Checkbox(
+                                    value: isSelected,
+                                    activeColor: const Color(0xFFFFD700),
+                                    checkColor: Colors.black,
+                                    onChanged: (_) => _toggleSelection(file.id),
+                                  )
+                                : Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
+                                        tooltip: 'Restore to Vault',
+                                        onPressed: () => _restoreFile(file),
+                                      ),
+                                      IconButton(
+                                        icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                                        tooltip: 'Delete Permanently',
+                                        onPressed: () => _deletePermanently(file),
+                                      ),
+                                    ],
                                   ),
-                                  IconButton(
-                                    icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
-                                    tooltip: 'Delete Permanently',
-                                    onPressed: () => _deletePermanently(file),
-                                  ),
-                                ],
-                              ),
-                      ),
-                    );
-                  },
+                          ),
+                        );
+                      }),
+                    ],
+                  ],
                 ),
     );
   }

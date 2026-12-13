@@ -82,12 +82,24 @@ class VaultService {
     return await _repository.getFolders(parentId: parentId);
   }
 
+  Future<List<VaultFolder>> getTrashFolders() async {
+    return await _repository.getTrashFolders();
+  }
+
   Future<void> renameFolder(int id, String newName) async {
     await _repository.renameFolder(id, newName);
   }
 
   Future<void> deleteFolder(int id) async {
     await _repository.deleteFolder(id);
+  }
+
+  Future<void> restoreFolderFromTrash(VaultFolder folder) async {
+    await _repository.restoreFolderFromTrash(folder);
+  }
+
+  Future<void> deleteFolderPermanently(VaultFolder folder) async {
+    await _repository.deleteFolderPermanently(folder);
   }
 
   Future<void> moveFilesToFolder(List<int> fileIds, int? targetFolderId) async {
@@ -136,13 +148,9 @@ class VaultService {
     final tempDbFile = File(p.join(tempDirPath, 'temp_vault.db'));
 
     try {
-      // 1. Download database backup from Google Drive
       await driveService.restoreDatabaseBackup(tempDbFile);
-
-      // 2. Replace local SQLite DB with downloaded DB
       await _repository.replaceDatabaseWithFile(tempDbFile);
 
-      // 3. Query all active files from restored DB and download any missing encrypted blobs
       final restoredFiles = await _repository.getAllActiveFiles();
       final cloudFiles = await driveService.listEncryptedBackups();
 
