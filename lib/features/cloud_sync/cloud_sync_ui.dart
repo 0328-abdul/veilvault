@@ -25,6 +25,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   bool _isLoading = false;
   bool _isSelectionMode = false;
   bool _hasDatabaseBackup = false;
+  double _totalStorageBytes = 0.0;
   String? _statusMessage;
 
   @override
@@ -58,6 +59,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       _selectedIds.clear();
       _isSelectionMode = false;
       _hasDatabaseBackup = false;
+      _totalStorageBytes = 0.0;
       _statusMessage = 'Signed out';
     });
   }
@@ -69,9 +71,17 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       final hasDb = files.any((f) => f.name == 'vault.db');
       final blobsOnly = files.where((f) => f.name != 'vault.db').toList();
 
+      double bytes = 0.0;
+      for (var f in blobsOnly) {
+        if (f.size != null) {
+          bytes += double.tryParse(f.size!) ?? 0.0;
+        }
+      }
+
       setState(() {
         _hasDatabaseBackup = hasDb;
         _cloudFiles = blobsOnly;
+        _totalStorageBytes = bytes;
         _selectedIds.clear();
         _isSelectionMode = false;
         _statusMessage = null;
@@ -115,14 +125,16 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Restore Entire Vault Structure?'),
         content: const Text(
           'This will download the cloud database (Vault Folders & Metadata) and sync all missing encrypted files from Google Drive.',
+          style: TextStyle(color: Colors.white70),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFFD700), foregroundColor: Colors.black),
@@ -177,12 +189,13 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Delete Cloud Backups?'),
         content: Text('Are you sure you want to delete ${_selectedIds.length} cloud backup(s) from Google Drive?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -203,6 +216,49 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         setState(() => _statusMessage = 'Deleted selected cloud backups.');
       } catch (e) {
         setState(() => _statusMessage = 'Delete error: $e');
+      } finally {
+        setState(() => _isLoading = false);
+      }
+    }
+  }
+
+  Future<void> _wipeAllCloudDataConfirm() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        title: const Text('Wipe All Cloud Backups?'),
+        content: const Text(
+          'This will permanently delete all encrypted files and the vault database backup from your Google Drive appDataFolder.',
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Wipe Everything'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      setState(() => _isLoading = true);
+      try {
+        final files = await widget.driveService.listEncryptedBackups();
+        for (var f in files) {
+          if (f.id != null) {
+            await widget.driveService.deleteBackup(f.id!);
+          }
+        }
+        await _loadCloudBackups();
+        setState(() => _statusMessage = 'Wiped all cloud backups from Google Drive.');
+      } catch (e) {
+        setState(() => _statusMessage = 'Wipe error: $e');
       } finally {
         setState(() => _isLoading = false);
       }
@@ -325,6 +381,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     }
   }
 
+  String _formatSize(double bytes) {
+    if (bytes < 1024) return '${bytes.toStringAsFixed(0)} B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isSignedIn = widget.driveService.isSignedIn;
@@ -366,10 +428,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                   ),
               ],
       ),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16.0),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            // Connection Status Header
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -379,7 +443,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.cloud_done, size: 40, color: Color(0xFFFFD700)),
+                  Icon(
+                    isSignedIn ? Icons.cloud_done : Icons.cloud_off,
+                    size: 40,
+                    color: isSignedIn ? const Color(0xFFFFD700) : Colors.white38,
+                  ),
                   const SizedBox(width: 16),
                   Expanded(
                     child: Column(
@@ -389,11 +457,11 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                           isSignedIn
                               ? 'Connected: ${widget.driveService.currentUser?.email}'
                               : 'Not Connected',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                         ),
                         const SizedBox(height: 4),
                         const Text(
-                          'Only encrypted binary blobs are sent to Google Drive appDataFolder. Keys are never uploaded.',
+                          'Zero-Knowledge: Encrypted binary blobs are stored in appDataFolder.',
                           style: TextStyle(fontSize: 12, color: Colors.white60),
                         ),
                       ],
@@ -412,138 +480,206 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                   backgroundColor: const Color(0xFFFFD700),
                   foregroundColor: Colors.black,
                   minimumSize: const Size.fromHeight(50),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
               )
-            else
-              Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          onPressed: _isLoading ? null : _syncLocalVaultToCloud,
-                          icon: const Icon(Icons.cloud_upload),
-                          label: const Text('Sync Vault'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFFFFD700),
-                            foregroundColor: Colors.black,
+            else ...[
+              // Cloud Storage Summary Dashboard Card
+              Container(
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1E2A1E),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.6), width: 1.5),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Cloud Storage Used',
+                              style: TextStyle(fontSize: 13, color: Colors.white60),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _formatSize(_totalStorageBytes),
+                              style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFFFFD700)),
+                            ),
+                          ],
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text(
+                              'Total Items Synced',
+                              style: TextStyle(fontSize: 13, color: Colors.white60),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${_cloudFiles.length} Blobs',
+                              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const Divider(height: 32, color: Colors.white12),
+                    Row(
+                      children: [
+                        Icon(
+                          _hasDatabaseBackup ? Icons.check_circle : Icons.warning_amber_rounded,
+                          color: _hasDatabaseBackup ? Colors.greenAccent : Colors.amber,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _hasDatabaseBackup
+                                ? 'Vault Folder Structure & Metadata Synced (vault.db)'
+                                : 'Folder Structure Backup Missing (Sync to upload)',
+                            style: TextStyle(fontSize: 12, color: Colors.white.withOpacity(0.8)),
                           ),
                         ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              // Main Action Buttons
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _isLoading ? null : _syncLocalVaultToCloud,
+                      icon: const Icon(Icons.cloud_upload),
+                      label: const Text('Sync Vault'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFFFD700),
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
-                      const SizedBox(width: 12),
-                      OutlinedButton.icon(
-                        onPressed: _handleSignOut,
-                        icon: const Icon(Icons.logout, color: Colors.redAccent),
-                        label: const Text('Disconnect', style: TextStyle(color: Colors.redAccent)),
-                      ),
-                    ],
+                    ),
                   ),
-                  if (_hasDatabaseBackup) ...[
-                    const SizedBox(height: 12),
-                    Card(
-                      color: const Color(0xFF1E2A1E),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        side: const BorderSide(color: Color(0xFFFFD700), width: 1),
-                      ),
-                      child: ListTile(
-                        leading: const Icon(Icons.folder_special, color: Color(0xFFFFD700)),
-                        title: const Text('Cloud Vault Structure Backup Found'),
-                        subtitle: const Text('Contains folders hierarchy & metadata index'),
-                        trailing: ElevatedButton.icon(
-                          onPressed: _isLoading ? null : _restoreFullVaultStructureAndFiles,
-                          icon: const Icon(Icons.settings_backup_restore, size: 18),
-                          label: const Text('Restore Full Vault'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFFFFD700),
-                            foregroundColor: Colors.black,
-                          ),
+                  const SizedBox(width: 12),
+                  if (_hasDatabaseBackup)
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: _isLoading ? null : _restoreFullVaultStructureAndFiles,
+                        icon: const Icon(Icons.settings_backup_restore),
+                        label: const Text('Restore Vault'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.white12,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                       ),
                     ),
-                  ],
                 ],
               ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _handleSignOut,
+                    icon: const Icon(Icons.logout, size: 18, color: Colors.white60),
+                    label: const Text('Disconnect Account', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                  ),
+                  TextButton.icon(
+                    onPressed: _isLoading ? null : _wipeAllCloudDataConfirm,
+                    icon: const Icon(Icons.delete_forever, size: 18, color: Colors.redAccent),
+                    label: const Text('Wipe Cloud Data', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                  ),
+                ],
+              ),
+            ],
             if (_statusMessage != null) ...[
               const SizedBox(height: 12),
-              Text(_statusMessage!, style: const TextStyle(color: Colors.amber)),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.amber.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.amber.withOpacity(0.5)),
+                ),
+                child: Text(
+                  _statusMessage!,
+                  style: const TextStyle(color: Colors.amber, fontSize: 13),
+                  textAlign: TextAlign.center,
+                ),
+              ),
             ],
             const SizedBox(height: 24),
-            const Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Encrypted File Blobs',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Expanded(
-              child: _isLoading
-                  ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)))
-                  : _cloudFiles.isEmpty
-                      ? Center(
-                          child: Text(
-                            isSignedIn
-                                ? 'No file blobs found in cloud.'
-                                : 'Connect your account to view cloud backups.',
-                            style: const TextStyle(color: Colors.white54),
-                          ),
-                        )
-                      : ListView.builder(
-                          itemCount: _cloudFiles.length,
-                          itemBuilder: (context, index) {
-                            final file = _cloudFiles[index];
-                            final isSelected = _selectedIds.contains(file.id);
+            if (isSignedIn && _cloudFiles.isNotEmpty)
+              Card(
+                color: Theme.of(context).colorScheme.surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Colors.white12),
+                ),
+                child: ExpansionTile(
+                  title: Text(
+                    'Advanced: Inspect Encrypted Blobs (${_cloudFiles.length})',
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white70),
+                  ),
+                  subtitle: const Text('Raw hash files stored on Google Drive', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                  children: [
+                    ListView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: _cloudFiles.length,
+                      itemBuilder: (context, index) {
+                        final file = _cloudFiles[index];
+                        final isSelected = _selectedIds.contains(file.id);
 
-                            return Card(
-                              color: isSelected ? const Color(0xFF2A2A2A) : Theme.of(context).colorScheme.surface,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                side: BorderSide(
-                                  color: isSelected ? const Color(0xFFFFD700) : Colors.transparent,
-                                  width: 1.5,
-                                ),
-                              ),
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                onLongPress: () => _toggleSelection(file.id),
-                                onTap: () {
-                                  if (_isSelectionMode) {
-                                    _toggleSelection(file.id);
-                                  }
-                                },
-                                leading: const Icon(Icons.lock_clock, color: Color(0xFFFFD700)),
-                                title: Text(file.name ?? 'Encrypted Blob'),
-                                subtitle: Text(
-                                  'Size: ${file.size != null ? (int.parse(file.size!) / 1024).toStringAsFixed(1) : 0} KB',
-                                ),
-                                trailing: _isSelectionMode
-                                    ? Checkbox(
-                                        value: isSelected,
-                                        activeColor: const Color(0xFFFFD700),
-                                        checkColor: Colors.black,
-                                        onChanged: (_) => _toggleSelection(file.id),
-                                      )
-                                    : Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          IconButton(
-                                            icon: const Icon(Icons.download, color: Color(0xFFFFD700)),
-                                            tooltip: 'Download & Restore to Local Vault',
-                                            onPressed: () => _restoreCloudBackup(file),
-                                          ),
-                                          IconButton(
-                                            icon: const Icon(Icons.delete, color: Colors.redAccent),
-                                            tooltip: 'Delete Cloud Backup',
-                                            onPressed: () => _deleteCloudBackup(file.id!),
-                                          ),
-                                        ],
-                                      ),
-                              ),
-                            );
+                        return ListTile(
+                          onLongPress: () => _toggleSelection(file.id),
+                          onTap: () {
+                            if (_isSelectionMode) {
+                              _toggleSelection(file.id);
+                            }
                           },
-                        ),
-            ),
+                          leading: const Icon(Icons.lock_clock, color: Color(0xFFFFD700), size: 20),
+                          title: Text(file.name ?? 'Encrypted Blob', style: const TextStyle(fontSize: 13)),
+                          subtitle: Text(
+                            'Size: ${file.size != null ? (int.parse(file.size!) / 1024).toStringAsFixed(1) : 0} KB',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          trailing: _isSelectionMode
+                              ? Checkbox(
+                                  value: isSelected,
+                                  activeColor: const Color(0xFFFFD700),
+                                  checkColor: Colors.black,
+                                  onChanged: (_) => _toggleSelection(file.id),
+                                )
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      icon: const Icon(Icons.download, color: Color(0xFFFFD700), size: 20),
+                                      tooltip: 'Restore Single Blob',
+                                      onPressed: () => _restoreCloudBackup(file),
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(Icons.delete, color: Colors.redAccent, size: 20),
+                                      tooltip: 'Delete Blob',
+                                      onPressed: () => _deleteCloudBackup(file.id!),
+                                    ),
+                                  ],
+                                ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
           ],
         ),
       ),
