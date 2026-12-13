@@ -885,9 +885,20 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final isAllSelected = filtered.isNotEmpty && _selectedIds.length == filtered.length;
 
     return PopScope(
-      canPop: _folderBreadcrumbs.isEmpty,
+      canPop: !_isSelectionMode && !_isSearching && _folderBreadcrumbs.isEmpty,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _folderBreadcrumbs.isNotEmpty) {
+        if (didPop) return;
+        if (_isSelectionMode) {
+          setState(() {
+            _selectedIds.clear();
+            _isSelectionMode = false;
+          });
+        } else if (_isSearching) {
+          setState(() {
+            _isSearching = false;
+            _searchQuery = '';
+          });
+        } else if (_folderBreadcrumbs.isNotEmpty) {
           _navigateUp();
         }
       },
@@ -1355,8 +1366,10 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
         },
         itemCount: _currentFiles.length,
         itemBuilder: (context, index) {
+          final file = _currentFiles[index];
           return _FileViewerItem(
-            vaultFile: _currentFiles[index],
+            key: ValueKey(file.encryptedFileName),
+            vaultFile: file,
             vaultService: widget.vaultService,
             masterPassword: widget.masterPassword,
           );
@@ -1372,6 +1385,7 @@ class _FileViewerItem extends StatefulWidget {
   final String masterPassword;
 
   const _FileViewerItem({
+    super.key,
     required this.vaultFile,
     required this.vaultService,
     required this.masterPassword,

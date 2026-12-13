@@ -138,7 +138,22 @@ class VaultService {
         if (!await downloadsDir.exists()) {
           await downloadsDir.create(recursive: true);
         }
-        final dest = File(p.join(downloadsDir.path, vaultFile.originalName));
+
+        String exportName = vaultFile.originalName;
+        File dest = File(p.join(downloadsDir.path, exportName));
+
+        // Duplicate filename safeguard: Append (1), (2) index if file already exists in Downloads
+        if (await dest.exists()) {
+          final ext = p.extension(exportName);
+          final nameWithoutExt = p.basenameWithoutExtension(exportName);
+          int counter = 1;
+          while (await dest.exists()) {
+            exportName = '$nameWithoutExt($counter)$ext';
+            dest = File(p.join(downloadsDir.path, exportName));
+            counter++;
+          }
+        }
+
         await tempFile.copy(dest.path);
       }
     } finally {
