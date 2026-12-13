@@ -1450,29 +1450,45 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
           ),
         ],
       ),
-      body: PageView.builder(
-        controller: _pageController,
-        onPageChanged: (index) {
-          setState(() {
-            _currentIndex = index;
-          });
-          _updatePreFetchWindow(index);
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification is ScrollEndNotification) {
+            final page = _pageController.page?.round();
+            if (page != null && page != _currentIndex) {
+              setState(() {
+                _currentIndex = page;
+              });
+            }
+            _updatePreFetchWindow(_currentIndex);
+          }
+          return false;
         },
-        itemCount: _currentFiles.length,
-        itemBuilder: (context, index) {
-          final file = _currentFiles[index];
-          final tempFile = _decryptedCache[index];
-          final isLoading = _loadingState[index] == true;
+        child: PageView.builder(
+          controller: _pageController,
+          allowImplicitScrolling: true,
+          onPageChanged: (index) {
+            if (_currentIndex != index) {
+              setState(() {
+                _currentIndex = index;
+              });
+            }
+          },
+          itemCount: _currentFiles.length,
+          itemBuilder: (context, index) {
+            final file = _currentFiles[index];
+            final tempFile = _decryptedCache[index];
+            final isLoading = _loadingState[index] == true;
 
-          return _FileViewerItem(
-            key: ValueKey(file.encryptedFileName),
-            vaultFile: file,
-            tempFile: tempFile,
-            isLoading: isLoading,
-            vaultService: widget.vaultService,
-            masterPassword: widget.masterPassword,
-          );
-        },
+            return _FileViewerItem(
+              key: ValueKey(file.encryptedFileName),
+              vaultFile: file,
+              tempFile: tempFile,
+              isLoading: isLoading,
+              vaultService: widget.vaultService,
+              masterPassword: widget.masterPassword,
+            );
+          },
+        ),
       ),
     );
   }
@@ -1574,7 +1590,13 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
 
     if (category == VaultFileCategory.image) {
       return InteractiveViewer(
-        child: Center(child: Image.file(widget.tempFile!)),
+        child: Center(
+          child: Image.file(
+            widget.tempFile!,
+            gaplessPlayback: true,
+            fit: BoxFit.contain,
+          ),
+        ),
       );
     } else if (category == VaultFileCategory.video) {
       return Center(
