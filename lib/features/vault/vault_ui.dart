@@ -1395,7 +1395,7 @@ class _FileViewerItem extends StatefulWidget {
   State<_FileViewerItem> createState() => _FileViewerItemState();
 }
 
-class _FileViewerItemState extends State<_FileViewerItem> {
+class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObserver {
   File? _tempFile;
   VideoPlayerController? _videoController;
   bool _isVideoInitialized = false;
@@ -1405,7 +1405,17 @@ class _FileViewerItemState extends State<_FileViewerItem> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _decryptAndLoad();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive || state == AppLifecycleState.hidden) {
+      if (_videoController != null && _videoController!.value.isPlaying) {
+        _videoController!.pause();
+      }
+    }
   }
 
   Future<void> _decryptAndLoad() async {
@@ -1450,6 +1460,7 @@ class _FileViewerItemState extends State<_FileViewerItem> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     final tempToClean = _tempFile;
     final controllerToClean = _videoController;
 

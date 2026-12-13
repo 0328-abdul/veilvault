@@ -167,27 +167,76 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _batchRestoreCloudBackups() async {
-    setState(() => _isLoading = true);
+    final selectedFiles = _cloudFiles.where((f) => f.id != null && _selectedIds.contains(f.id)).toList();
+    if (selectedFiles.isEmpty) return;
+
+    if (!mounted) return;
+
     int restoredCount = 0;
+    final progressStream = StreamController<double>();
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.download, color: Color(0xFFFFD700)),
+            SizedBox(width: 10),
+            Text('Restoring Backups...'),
+          ],
+        ),
+        content: StreamBuilder<double>(
+          stream: progressStream.stream,
+          initialData: 0.0,
+          builder: (context, snapshot) {
+            final progress = snapshot.data ?? 0.0;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(
+                  value: progress,
+                  color: const Color(0xFFFFD700),
+                  backgroundColor: Colors.white12,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Downloading $restoredCount of ${selectedFiles.length} file(s)...',
+                  style: const TextStyle(color: Colors.white70),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
     try {
-      for (var file in _cloudFiles) {
-        if (file.id != null && file.name != null && _selectedIds.contains(file.id)) {
+      for (int i = 0; i < selectedFiles.length; i++) {
+        final file = selectedFiles[i];
+        if (file.id != null && file.name != null) {
           await widget.vaultService.restoreEncryptedBackup(
             driveFileId: file.id!,
             fileName: file.name!,
             driveService: widget.driveService,
           );
           restoredCount++;
+          await Future.delayed(const Duration(milliseconds: 10));
+          progressStream.add((i + 1) / selectedFiles.length);
         }
       }
       setState(() => _statusMessage = 'Successfully restored $restoredCount backup(s) to Vault!');
     } catch (e) {
       setState(() => _statusMessage = 'Restore error: $e');
     } finally {
+      progressStream.close();
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
       setState(() {
         _selectedIds.clear();
         _isSelectionMode = false;
-        _isLoading = false;
       });
     }
   }
