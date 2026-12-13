@@ -31,8 +31,15 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   @override
   void initState() {
     super.initState();
+    _initDriveSession();
+  }
+
+  Future<void> _initDriveSession() async {
+    if (!widget.driveService.isSignedIn) {
+      await widget.driveService.signInSilently();
+    }
     if (widget.driveService.isSignedIn) {
-      _loadCloudBackups();
+      await _loadCloudBackups();
     }
   }
 

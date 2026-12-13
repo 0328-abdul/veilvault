@@ -39,6 +39,7 @@ class VaultGalleryScreen extends StatefulWidget {
 class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   List<VaultFolder> _folders = [];
   List<VaultFile> _files = [];
+  List<VaultFile> _allFiles = [];
   final List<VaultFolder> _folderBreadcrumbs = [];
   final Set<int> _selectedIds = {};
   bool _isLoading = true;
@@ -121,10 +122,12 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final currentFolderId = _currentFolder?.id;
     final folders = await widget.vaultService.getFolders(parentId: currentFolderId);
     final files = await widget.vaultService.getFilesByFolder(folderId: currentFolderId);
+    final allFiles = await widget.vaultService.getAllActiveFiles();
     if (mounted) {
       setState(() {
         _folders = folders;
         _files = files;
+        _allFiles = allFiles;
         _isLoading = false;
         _selectedIds.clear();
         _isSelectionMode = false;
@@ -826,7 +829,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   }
 
   List<VaultFile> get _filteredFiles {
-    return _files.where((file) {
+    final sourceFiles = _isSearching ? _allFiles : _files;
+    return sourceFiles.where((file) {
       final matchesSearch = file.originalName.toLowerCase().contains(_searchQuery.toLowerCase());
       bool matchesFilter = true;
       if (_mediaFilter == VaultMediaTypeFilter.photos) {

@@ -5,14 +5,15 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 class GoogleAuthClient extends http.BaseClient {
-  final Map<String, String> _headers;
+  final GoogleSignInAccount _account;
   final http.Client _client = http.Client();
 
-  GoogleAuthClient(this._headers);
+  GoogleAuthClient(this._account);
 
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) {
-    request.headers.addAll(_headers);
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final headers = await _account.authHeaders;
+    request.headers.addAll(headers);
     return _client.send(request);
   }
 }
@@ -43,14 +44,28 @@ class DriveService {
     }
   }
 
+  /// Attempts silent sign-in on app startup/session init to restore previous Google Drive session seamlessly.
+  Future<bool> signInSilently() async {
+    try {
+      _currentUser = await _googleSignIn.signInSilently();
+      if (_currentUser == null) return false;
+
+      final authenticateClient = GoogleAuthClient(_currentUser!);
+      _driveApi = drive.DriveApi(authenticateClient);
+
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /// Signs in the user with Google OAuth 2.0.
   Future<bool> signIn() async {
     try {
       _currentUser = await _googleSignIn.signIn();
       if (_currentUser == null) return false;
 
-      final authHeaders = await _currentUser!.authHeaders;
-      final authenticateClient = GoogleAuthClient(authHeaders);
+      final authenticateClient = GoogleAuthClient(_currentUser!);
       _driveApi = drive.DriveApi(authenticateClient);
 
       return true;
