@@ -381,10 +381,6 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final mode = await _showImportModeDialog('Import Entire Folder');
     if (mode == null) return;
 
-    // Signal intentional background OS action to prevent panic lock
-    final secSettings = widget.vaultService.securitySettingsService;
-    if (secSettings != null) secSettings.isIntentionalBackground = true;
-
     Map<String, dynamic> nativeResult = {};
     List<Map<String, dynamic>> folderFiles = [];
     try {
@@ -415,8 +411,6 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
         } catch (_) {}
       }
     }
-    
-    if (secSettings != null) secSettings.isIntentionalBackground = false;
 
     final List<File> validFiles = [];
     final List<String?> contentUris = [];
@@ -460,29 +454,23 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
 
     if (!mounted) return;
 
-    // Stream controller to broadcast progress updates smoothly without locking UI
-    final progressStream = StreamController<int>();
-
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Row(
-          children: [
-            const Icon(Icons.folder_zip, color: Color(0xFFFFD700)),
-            const SizedBox(width: 10),
-            Expanded(child: Text('Encrypting Into "$importedFolderName"...', overflow: TextOverflow.ellipsis)),
-          ],
-        ),
-        content: StreamBuilder<int>(
-          stream: progressStream.stream,
-          initialData: 0,
-          builder: (context, snapshot) {
-            final progressCount = snapshot.data ?? 0;
-            final progress = validFiles.isEmpty ? 0.0 : progressCount / validFiles.length;
-            return Column(
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final progress = currentProgress / validFiles.length;
+          return AlertDialog(
+            backgroundColor: const Color(0xFF1E1E1E),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: Row(
+              children: [
+                const Icon(Icons.folder_zip, color: Color(0xFFFFD700)),
+                const SizedBox(width: 10),
+                Expanded(child: Text('Encrypting Into "$importedFolderName"...', overflow: TextOverflow.ellipsis)),
+              ],
+            ),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 LinearProgressIndicator(
@@ -492,13 +480,13 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  'Encrypting $progressCount of ${validFiles.length} file(s)...',
+                  'Encrypting $currentProgress of ${validFiles.length} file(s)...',
                   style: const TextStyle(color: Colors.white70),
                 ),
               ],
-            );
-          },
-        ),
+            ),
+          );
+        },
       ),
     );
 
@@ -521,9 +509,6 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
           }
         }
 
-        // Delay to allow UI thread to process the progress update frame
-        await Future.delayed(const Duration(milliseconds: 10));
-
         await widget.vaultService.encryptAndStoreFile(
           inputFile: fileToEncrypt,
           password: widget.masterPassword,
@@ -542,13 +527,11 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
         }
 
         currentProgress++;
-        progressStream.add(currentProgress);
       }
       try {
         await tempDir.delete(recursive: true);
       } catch (_) {}
     } finally {
-      progressStream.close();
       if (mounted) Navigator.of(context, rootNavigator: true).pop();
     }
 
@@ -564,16 +547,11 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final mode = await _showImportModeDialog('Import Mode');
     if (mode == null) return;
 
-    final secSettings = widget.vaultService.securitySettingsService;
-    if (secSettings != null) secSettings.isIntentionalBackground = true;
-
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         type: FileType.any,
       );
-      
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
 
       if (result != null && result.files.isNotEmpty) {
         setState(() => _isLoading = true);
@@ -610,18 +588,41 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       return;
     }
 
-    final filtered = _filteredFiles;
-    final initialIndex = filtered.indexOf(vaultFile);
+    try {
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))),
+      );
 
-    await Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => FileViewerScreen(
-        files: filtered,
-        initialIndex: initialIndex >= 0 ? initialIndex : 0,
-        vaultService: widget.vaultService,
-        masterPassword: widget.masterPassword,
-      ),
-    ));
-    await loadFiles();
+      final tempFile = await widget.vaultService.decryptForViewing(
+        vaultFile: vaultFile,
+        password: widget.masterPassword,
+      );
+
+      if (mounted) {
+        Navigator.of(context).pop();
+
+        await Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => FileViewerScreen(
+            tempFile: tempFile,
+            vaultFile: vaultFile,
+            vaultService: widget.vaultService,
+            masterPassword: widget.masterPassword,
+          ),
+        ));
+
+        await widget.vaultService.secureCleanup(tempFile);
+        await loadFiles();
+      }
+    } catch (e) {
+      if (mounted) {
+        Navigator.of(context).pop();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to decrypt: $e')),
+        );
+      }
+    }
   }
 
   void _toggleSelection(int? id) {
@@ -1119,15 +1120,15 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
 }
 
 class FileViewerScreen extends StatefulWidget {
-  final List<VaultFile> files;
-  final int initialIndex;
+  final File tempFile;
+  final VaultFile vaultFile;
   final VaultService vaultService;
   final String masterPassword;
 
   const FileViewerScreen({
     super.key,
-    required this.files,
-    required this.initialIndex,
+    required this.tempFile,
+    required this.vaultFile,
     required this.vaultService,
     required this.masterPassword,
   });
@@ -1137,38 +1138,36 @@ class FileViewerScreen extends StatefulWidget {
 }
 
 class _FileViewerScreenState extends State<FileViewerScreen> {
-  late PageController _pageController;
-  late int _currentIndex;
-  late List<VaultFile> _currentFiles;
+  VideoPlayerController? _videoController;
+  bool _isVideoInitialized = false;
 
   @override
   void initState() {
     super.initState();
-    _currentFiles = List.from(widget.files);
-    _currentIndex = widget.initialIndex;
-    _pageController = PageController(initialPage: _currentIndex);
+    if (widget.vaultFile.category == VaultFileCategory.video) {
+      _initVideoPlayer();
+    }
+  }
+
+  Future<void> _initVideoPlayer() async {
+    _videoController = VideoPlayerController.file(widget.tempFile);
+    await _videoController!.initialize();
+    setState(() => _isVideoInitialized = true);
+    _videoController!.play();
   }
 
   @override
   void dispose() {
-    _pageController.dispose();
+    _videoController?.dispose();
     super.dispose();
   }
 
-  Future<void> _exportCurrentToPublicGallery() async {
-    if (_currentFiles.isEmpty) return;
-    final vaultFile = _currentFiles[_currentIndex];
+  Future<void> _exportToPublicGallery() async {
     try {
-      final secSettings = widget.vaultService.securitySettingsService;
-      if (secSettings != null) secSettings.isIntentionalBackground = true;
-
       await widget.vaultService.exportToGallery(
-        vaultFile: vaultFile,
+        vaultFile: widget.vaultFile,
         password: widget.masterPassword,
       );
-
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
-
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Exported file to device Downloads/Gallery!')),
@@ -1183,152 +1182,9 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
     }
   }
 
-  Future<void> _moveCurrentToTrash() async {
-    if (_currentFiles.isEmpty) return;
-    final vaultFile = _currentFiles[_currentIndex];
-    await widget.vaultService.softDeleteFile(vaultFile);
-    
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Moved to Recycle Bin')),
-      );
-      setState(() {
-        _currentFiles.removeAt(_currentIndex);
-        if (_currentFiles.isEmpty) {
-          Navigator.pop(context);
-        } else {
-          if (_currentIndex >= _currentFiles.length) {
-            _currentIndex = _currentFiles.length - 1;
-          }
-          _pageController.jumpToPage(_currentIndex);
-        }
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_currentFiles.isEmpty) return const Scaffold(backgroundColor: Colors.black);
-    final vaultFile = _currentFiles[_currentIndex];
-
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: Text(vaultFile.originalName, style: const TextStyle(fontSize: 16)),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.download_outlined, color: Color(0xFFFFD700)),
-            tooltip: 'Export to Device',
-            onPressed: _exportCurrentToPublicGallery,
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-            tooltip: 'Move to Trash',
-            onPressed: _moveCurrentToTrash,
-          ),
-        ],
-      ),
-      body: PageView.builder(
-        controller: _pageController,
-        onPageChanged: (index) {
-          setState(() {
-            _currentIndex = index;
-          });
-        },
-        itemCount: _currentFiles.length,
-        itemBuilder: (context, index) {
-          return _FileViewerItem(
-            vaultFile: _currentFiles[index],
-            vaultService: widget.vaultService,
-            masterPassword: widget.masterPassword,
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _FileViewerItem extends StatefulWidget {
-  final VaultFile vaultFile;
-  final VaultService vaultService;
-  final String masterPassword;
-
-  const _FileViewerItem({
-    required this.vaultFile,
-    required this.vaultService,
-    required this.masterPassword,
-  });
-
-  @override
-  State<_FileViewerItem> createState() => _FileViewerItemState();
-}
-
-class _FileViewerItemState extends State<_FileViewerItem> {
-  File? _tempFile;
-  VideoPlayerController? _videoController;
-  bool _isVideoInitialized = false;
-  bool _isError = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _decryptAndLoad();
-  }
-
-  Future<void> _decryptAndLoad() async {
-    try {
-      final tempFile = await widget.vaultService.decryptForViewing(
-        vaultFile: widget.vaultFile,
-        password: widget.masterPassword,
-      );
-      if (mounted) {
-        setState(() {
-          _tempFile = tempFile;
-        });
-        if (widget.vaultFile.category == VaultFileCategory.video) {
-          _initVideoPlayer();
-        }
-      } else {
-        // If unmounted before state is set, cleanup immediately
-        await widget.vaultService.secureCleanup(tempFile);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _isError = true);
-      }
-    }
-  }
-
-  Future<void> _initVideoPlayer() async {
-    if (_tempFile == null) return;
-    _videoController = VideoPlayerController.file(_tempFile!);
-    await _videoController!.initialize();
-    if (mounted) {
-      setState(() => _isVideoInitialized = true);
-      _videoController!.play();
-    }
-  }
-
-  @override
-  void dispose() {
-    _videoController?.dispose();
-    if (_tempFile != null) {
-      widget.vaultService.secureCleanup(_tempFile!);
-    }
-    super.dispose();
-  }
-
   Future<void> _openWithSystemApp() async {
-    if (_tempFile == null) return;
     try {
-      final secSettings = widget.vaultService.securitySettingsService;
-      if (secSettings != null) secSettings.isIntentionalBackground = true;
-
-      await OpenFilex.open(_tempFile!.path);
-
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
+      await OpenFilex.open(widget.tempFile.path);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1338,88 +1194,109 @@ class _FileViewerItemState extends State<_FileViewerItem> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (_isError) {
-      return const Center(child: Text('Failed to decrypt file', style: TextStyle(color: Colors.redAccent)));
-    }
-    if (_tempFile == null) {
-      return const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)));
-    }
-
-    final category = widget.vaultFile.category;
-
-    if (category == VaultFileCategory.image) {
-      return InteractiveViewer(
-        child: Center(child: Image.file(_tempFile!)),
-      );
-    } else if (category == VaultFileCategory.video) {
-      return Center(
-        child: _isVideoInitialized
-            ? AspectRatio(
-                aspectRatio: _videoController!.value.aspectRatio,
-                child: Stack(
-                  alignment: Alignment.bottomCenter,
-                  children: [
-                    VideoPlayer(_videoController!),
-                    VideoProgressIndicator(_videoController!, allowScrubbing: true),
-                    Align(
-                      alignment: Alignment.center,
-                      child: IconButton(
-                        iconSize: 64,
-                        icon: Icon(
-                          _videoController!.value.isPlaying ? Icons.pause_circle : Icons.play_circle,
-                          color: Colors.white70,
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _videoController!.value.isPlaying ? _videoController!.pause() : _videoController!.play();
-                          });
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              )
-            : const CircularProgressIndicator(color: Color(0xFFFFD700)),
-      );
-    } else {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              category == VaultFileCategory.document ? Icons.description : (category == VaultFileCategory.audio ? Icons.audiotrack : Icons.insert_drive_file),
-              size: 96,
-              color: const Color(0xFFFFD700),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              widget.vaultFile.originalName,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Size: ${(widget.vaultFile.size / 1024).toStringAsFixed(1)} KB',
-              style: const TextStyle(color: Colors.white60),
-            ),
-            const SizedBox(height: 32),
-            ElevatedButton.icon(
-              icon: const Icon(Icons.open_in_new, color: Colors.black),
-              label: const Text('Open / Preview File'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFFFD700),
-                foregroundColor: Colors.black,
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: _openWithSystemApp,
-            ),
-          ],
-        ),
+  Future<void> _moveToTrash() async {
+    await widget.vaultService.softDeleteFile(widget.vaultFile);
+    if (mounted) {
+      Navigator.pop(context); // Close viewer
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Moved to Recycle Bin')),
       );
     }
   }
-}
 
+  @override
+  Widget build(BuildContext context) {
+    final category = widget.vaultFile.category;
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: Text(widget.vaultFile.originalName),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.download_outlined, color: Color(0xFFFFD700)),
+            tooltip: 'Export to Device',
+            onPressed: _exportToPublicGallery,
+          ),
+          IconButton(
+            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+            tooltip: 'Move to Trash',
+            onPressed: _moveToTrash,
+          ),
+        ],
+      ),
+      body: Center(
+        child: category == VaultFileCategory.image
+            ? Image.file(widget.tempFile)
+            : category == VaultFileCategory.video
+                ? _isVideoInitialized
+                    ? AspectRatio(
+                        aspectRatio: _videoController!.value.aspectRatio,
+                        child: Stack(
+                          alignment: Alignment.bottomCenter,
+                          children: [
+                            VideoPlayer(_videoController!),
+                            VideoProgressIndicator(_videoController!, allowScrubbing: true),
+                            Align(
+                              alignment: Alignment.center,
+                              child: IconButton(
+                                iconSize: 64,
+                                icon: Icon(
+                                  _videoController!.value.isPlaying ? Icons.pause_circle : Icons.play_circle,
+                                  color: Colors.white70,
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _videoController!.value.isPlaying
+                                        ? _videoController!.pause()
+                                        : _videoController!.play();
+                                  });
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : const CircularProgressIndicator(color: Color(0xFFFFD700))
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        category == VaultFileCategory.document
+                            ? Icons.description
+                            : category == VaultFileCategory.audio
+                                ? Icons.audiotrack
+                                : Icons.insert_drive_file,
+                        size: 96,
+                        color: const Color(0xFFFFD700),
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        widget.vaultFile.originalName,
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Size: ${(widget.vaultFile.size / 1024).toStringAsFixed(1)} KB',
+                        style: const TextStyle(color: Colors.white60),
+                      ),
+                      const SizedBox(height: 32),
+                      ElevatedButton.icon(
+                        icon: const Icon(Icons.open_in_new, color: Colors.black),
+                        label: const Text('Open / Preview File'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFFFD700),
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        onPressed: _openWithSystemApp,
+                      ),
+                    ],
+                  ),
+      ),
+    );
+  }
+}
