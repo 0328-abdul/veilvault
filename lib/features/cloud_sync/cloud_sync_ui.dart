@@ -407,7 +407,15 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         _statusMessage = 'Sync Complete!\nUploaded: $uploadedCount new file(s) & DB\nSkipped: $skippedCount already synced.';
       });
     } catch (e) {
-      setState(() => _statusMessage = 'Sync error: $e');
+      final errStr = e.toString().toLowerCase();
+      if (errStr.contains('403') || errStr.contains('quotaexceeded') || errStr.contains('quota')) {
+        setState(() => _statusMessage = 'Google Drive storage is full (Quota Exceeded). Please free up space in your Google account.');
+      } else if (errStr.contains('401') || errStr.contains('unauthorized')) {
+        await _handleSignOut();
+        setState(() => _statusMessage = 'Google session expired. Please connect again.');
+      } else {
+        setState(() => _statusMessage = 'Sync error: $e');
+      }
     } finally {
       progressStream.close();
       if (mounted) Navigator.of(context, rootNavigator: true).pop();

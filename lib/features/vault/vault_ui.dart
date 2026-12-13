@@ -687,8 +687,16 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       }
     } catch (e) {
       if (mounted) {
+        final errStr = e.toString().toLowerCase();
+        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('errno = 28');
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error importing files: $e')),
+          SnackBar(
+            content: Text(
+              isDiskFull
+                  ? 'Insufficient phone storage space to encrypt files. Please free up device space.'
+                  : 'Error importing files: $e',
+            ),
+          ),
         );
       }
     }
