@@ -422,23 +422,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     }
   }
 
-  Future<void> _restoreCloudBackup(drive.File file) async {
-    if (file.id == null || file.name == null) return;
-    setState(() => _isLoading = true);
-    try {
-      await widget.vaultService.restoreEncryptedBackup(
-        driveFileId: file.id!,
-        fileName: file.name!,
-        driveService: widget.driveService,
-      );
-      setState(() => _statusMessage = 'Successfully restored "${file.name}" to local Vault!');
-    } catch (e) {
-      setState(() => _statusMessage = 'Failed to restore: $e');
-    } finally {
-      setState(() => _isLoading = false);
-    }
-  }
-
   Future<void> _deleteCloudBackup(String fileId) async {
     setState(() => _isLoading = true);
     try {
@@ -729,20 +712,10 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                                   checkColor: Colors.black,
                                   onChanged: (_) => _toggleSelection(file.id),
                                 )
-                              : Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    IconButton(
-                                      icon: const Icon(Icons.download, color: Color(0xFFFFD700), size: 20),
-                                      tooltip: 'Restore Single Blob',
-                                      onPressed: () => _restoreCloudBackup(file),
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(Icons.delete, color: Colors.redAccent, size: 20),
-                                      tooltip: 'Delete Blob',
-                                      onPressed: () => _deleteCloudBackup(file.id!),
-                                    ),
-                                  ],
+                              : IconButton(
+                                  icon: const Icon(Icons.delete, color: Colors.redAccent, size: 20),
+                                  tooltip: 'Delete Blob',
+                                  onPressed: () => _deleteCloudBackup(file.id!),
                                 ),
                         );
                       },

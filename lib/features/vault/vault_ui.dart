@@ -986,11 +986,6 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     },
                   ),
                   IconButton(
-                    icon: const Icon(Icons.refresh),
-                    onPressed: loadFiles,
-                    tooltip: 'Refresh Vault',
-                  ),
-                  IconButton(
                     icon: Icon(_isSearching ? Icons.close : Icons.search),
                     onPressed: () {
                       setState(() {
