@@ -265,6 +265,16 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     return result.map((json) => VaultFile.fromMap(json)).toList();
   }
 
+  Future<int> autoPurgeOldFolders(Duration maxAge) async {
+    final db = await instance.database;
+    final cutoff = DateTime.now().subtract(maxAge).toIso8601String();
+    return await db.delete(
+      'vault_folders',
+      where: 'isDeleted = 1 AND createdAt <= ?',
+      whereArgs: [cutoff],
+    );
+  }
+
   Future<int> softDelete(int id) async {
     final db = await instance.database;
     return await db.update(
@@ -316,12 +326,10 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
   Future<int> deleteFolderPermanently(int folderId) async {
     final db = await instance.database;
-    // Delete files in folder first
     final files = await db.query('vault_files', columns: ['id'], where: 'folderId = ?', whereArgs: [folderId]);
     for (var f in files) {
       await deletePermanently(f['id'] as int);
     }
-    // Delete subfolders
     final subs = await db.query('vault_folders', columns: ['id'], where: 'parentId = ?', whereArgs: [folderId]);
     for (var s in subs) {
       await deleteFolderPermanently(s['id'] as int);

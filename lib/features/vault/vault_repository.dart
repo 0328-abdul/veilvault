@@ -126,6 +126,7 @@ class VaultRepository {
     for (var file in oldFiles) {
       await deleteFilePermanently(file);
     }
+    await _db.autoPurgeOldFolders(maxAge);
   }
 
   Future<void> replaceDatabaseWithFile(File newDbFile) async {

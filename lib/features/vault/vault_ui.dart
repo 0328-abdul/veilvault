@@ -554,23 +554,82 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       );
 
       if (result != null && result.files.isNotEmpty) {
-        setState(() => _isLoading = true);
+        final totalFiles = result.files.length;
         final isMoveMode = mode == 'move';
+        int currentProgress = 0;
 
-        for (PlatformFile platformFile in result.files) {
-          if (platformFile.path != null) {
-            final file = File(platformFile.path!);
-            await widget.vaultService.encryptAndStoreFile(
-              inputFile: file,
-              password: widget.masterPassword,
-              deleteOriginal: isMoveMode,
-              contentUri: platformFile.identifier,
-              folderId: _currentFolder?.id,
-            );
+        final progressStream = StreamController<double>();
+
+        if (!mounted) return;
+
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: const Color(0xFF1E1E1E),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: const Row(
+              children: [
+                Icon(Icons.lock, color: Color(0xFFFFD700)),
+                SizedBox(width: 10),
+                Text('Encrypting Files...'),
+              ],
+            ),
+            content: StreamBuilder<double>(
+              stream: progressStream.stream,
+              initialData: 0.0,
+              builder: (context, snapshot) {
+                final progress = snapshot.data ?? 0.0;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      value: progress,
+                      color: const Color(0xFFFFD700),
+                      backgroundColor: Colors.white12,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Encrypting $currentProgress of $totalFiles file(s)...',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+
+        try {
+          for (PlatformFile platformFile in result.files) {
+            if (platformFile.path != null) {
+              final file = File(platformFile.path!);
+
+              await Future.delayed(const Duration(milliseconds: 10));
+
+              await widget.vaultService.encryptAndStoreFile(
+                inputFile: file,
+                password: widget.masterPassword,
+                deleteOriginal: isMoveMode,
+                contentUri: platformFile.identifier,
+                folderId: _currentFolder?.id,
+              );
+
+              currentProgress++;
+              progressStream.add(currentProgress / totalFiles);
+            }
           }
+        } finally {
+          progressStream.close();
+          if (mounted) Navigator.of(context, rootNavigator: true).pop();
         }
 
         await loadFiles();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Successfully encrypted $totalFiles file(s)!')),
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -578,7 +637,6 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
           SnackBar(content: Text('Error importing files: $e')),
         );
       }
-      setState(() => _isLoading = false);
     }
   }
 

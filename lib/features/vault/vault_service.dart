@@ -254,7 +254,24 @@ class VaultService {
     }
   }
 
-  Future<void> restoreFromTrash(VaultFile vaultFile) async {
+  Future<void> restoreFromTrash(VaultFile vaultFile, {DriveService? driveService}) async {
+    final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
+    if ((localEncrypted == null || !await localEncrypted.exists()) && driveService != null && driveService.isSignedIn) {
+      try {
+        final cloudFiles = await driveService.listEncryptedBackups();
+        final driveFile = cloudFiles.firstWhere(
+          (f) => f.name == vaultFile.encryptedFileName,
+          orElse: () => drive.File(),
+        );
+        if (driveFile.id != null) {
+          final newEncrypted = await _repository.createEmptyEncryptedFile();
+          await driveService.downloadEncryptedFile(
+            fileId: driveFile.id!,
+            destinationFile: newEncrypted,
+          );
+        }
+      } catch (_) {}
+    }
     await _repository.restoreFromTrash(vaultFile);
   }
 
