@@ -169,21 +169,38 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   Future<void> _syncLocalVaultToCloud() async {
     setState(() => _isLoading = true);
     try {
-      final localFiles = await widget.vaultService.getAllActiveFiles(); // Fixed: Get all files including those inside folders
-      int uploadedCount = 0;
+      final localFiles = await widget.vaultService.getAllActiveFiles(); // Get all active encrypted files
 
+      // 1. Fetch cloud files for Delta Sync comparison
+      final cloudFiles = await widget.driveService.listEncryptedBackups();
+      final Set<String> cloudFileNames = cloudFiles.map((e) => e.name ?? '').toSet();
+
+      int uploadedCount = 0;
+      int skippedCount = 0;
+
+      // 2. Upload SQLite Database for Folder Hierarchy Sync
+      final dbFile = await widget.vaultService.getDatabaseFile();
+      if (dbFile != null && await dbFile.exists()) {
+        await widget.driveService.uploadDatabaseBackup(dbFile);
+      }
+
+      // 3. Upload missing encrypted blobs (Delta Sync)
       for (VaultFile vaultFile in localFiles) {
-        final encryptedFile = await widget.vaultService.getEncryptedFile(vaultFile);
-        if (encryptedFile != null && await encryptedFile.exists()) {
-          await widget.driveService.uploadEncryptedFile(encryptedFile);
-          uploadedCount++;
+        if (!cloudFileNames.contains(vaultFile.encryptedFileName)) {
+          final encryptedFile = await widget.vaultService.getEncryptedFile(vaultFile);
+          if (encryptedFile != null && await encryptedFile.exists()) {
+            await widget.driveService.uploadEncryptedFile(encryptedFile);
+            uploadedCount++;
+          }
+        } else {
+          skippedCount++;
         }
       }
 
       await _loadCloudBackups();
-      setState(() => _statusMessage = uploadedCount > 0
-          ? 'Successfully uploaded $uploadedCount encrypted blob(s) to Google Drive!'
-          : 'No local files available to sync.');
+      setState(() {
+        _statusMessage = 'Sync Complete!\nUploaded: $uploadedCount new file(s) & DB\nSkipped: $skippedCount already synced.';
+      });
     } catch (e) {
       setState(() => _statusMessage = 'Sync error: $e');
     } finally {

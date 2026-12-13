@@ -53,6 +53,42 @@ class DriveService {
     _driveApi = null;
   }
 
+  /// Uploads the SQLite DB file containing folder hierarchy and metadata.
+  Future<drive.File> uploadDatabaseBackup(File dbFile) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    // 1. Check if DB already exists on Drive
+    final existingFiles = await _driveApi!.files.list(
+      spaces: 'appDataFolder',
+      q: "name = 'vault.db'",
+      $fields: 'files(id)',
+    );
+
+    final media = drive.Media(
+      dbFile.openRead(),
+      await dbFile.length(),
+    );
+
+    if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
+      // Update existing DB
+      final fileId = existingFiles.files!.first.id!;
+      return await _driveApi!.files.update(
+        drive.File(),
+        fileId,
+        uploadMedia: media,
+      );
+    } else {
+      // Create new DB file
+      final driveFile = drive.File()
+        ..name = 'vault.db'
+        ..parents = ['appDataFolder'];
+      return await _driveApi!.files.create(
+        driveFile,
+        uploadMedia: media,
+      );
+    }
+  }
+
   /// Uploads an ENCRYPTED file blob to the private Google Drive appDataFolder.
   /// Zero-knowledge guarantee: Only binary encrypted blobs touch the network.
   Future<drive.File> uploadEncryptedFile(File encryptedFile) async {
@@ -108,5 +144,23 @@ class DriveService {
   Future<void> deleteBackup(String fileId) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
     await _driveApi!.files.delete(fileId);
+  }
+
+  /// Downloads the SQLite DB backup from Google Drive and restores it to local storage.
+  Future<void> restoreDatabaseBackup(File localDbDest) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    final existingFiles = await _driveApi!.files.list(
+      spaces: 'appDataFolder',
+      q: "name = 'vault.db'",
+      $fields: 'files(id)',
+    );
+
+    if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
+      final fileId = existingFiles.files!.first.id!;
+      await downloadEncryptedFile(fileId: fileId, destinationFile: localDbDest);
+    } else {
+      throw Exception('No vault.db backup found on Google Drive.');
+    }
   }
 }
