@@ -134,12 +134,31 @@ class VaultRepository {
     }
   }
 
+  Future<void> wipeAllTempDecryptedFiles() async {
+    final tempPath = await tempDecryptedDirectoryPath;
+    final tempDir = Directory(tempPath);
+    if (await tempDir.exists()) {
+      try {
+        final files = tempDir.listSync();
+        for (var file in files) {
+          if (file is File) {
+            await secureDeleteTempFile(file);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   Future<void> secureDeleteTempFile(File tempFile) async {
     if (await tempFile.exists()) {
-      final randAccess = await tempFile.open(mode: FileMode.write);
-      await randAccess.writeFrom(List.filled(1024, 0));
-      await randAccess.close();
-      await tempFile.delete();
+      try {
+        final randAccess = await tempFile.open(mode: FileMode.write);
+        await randAccess.writeFrom(List.filled(1024, 0));
+        await randAccess.close();
+      } catch (_) {}
+      try {
+        await tempFile.delete();
+      } catch (_) {}
     }
   }
 }

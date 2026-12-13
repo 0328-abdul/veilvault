@@ -117,23 +117,41 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
   Future<int> softDeleteFolder(int id) async {
     final db = await instance.database;
-    // Also soft delete all files inside this folder
+    final now = DateTime.now().toIso8601String();
+    
+    // 1. Mark the folder itself as deleted
     await db.update(
-      'vault_files',
-      {
-        'isDeleted': 1,
-        'deletedAt': DateTime.now().toIso8601String(),
-      },
-      where: 'folderId = ?',
-      whereArgs: [id],
-    );
-
-    return await db.update(
       'vault_folders',
       {'isDeleted': 1},
       where: 'id = ?',
       whereArgs: [id],
     );
+
+    // 2. Mark all files directly inside this folder as deleted
+    await db.update(
+      'vault_files',
+      {
+        'isDeleted': 1,
+        'deletedAt': now,
+      },
+      where: 'folderId = ?',
+      whereArgs: [id],
+    );
+
+    // 3. Find and recursively delete all nested subfolders and their files
+    final subfolders = await db.query(
+      'vault_folders',
+      columns: ['id'],
+      where: 'parentId = ? AND isDeleted = 0',
+      whereArgs: [id],
+    );
+
+    for (var sub in subfolders) {
+      final subId = sub['id'] as int;
+      await softDeleteFolder(subId); // recursive call
+    }
+
+    return 1;
   }
 
   // --- File Operations ---

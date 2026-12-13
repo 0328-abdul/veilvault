@@ -40,7 +40,10 @@ class _VeilVaultAppState extends State<VeilVaultApp> {
     final repo = VaultRepository();
     final secSettings = SecuritySettingsService();
 
-    // Apply FLAG_SECURE on launch based on user preference
+    // 3. Clean up any leftover decrypted temp files from a previous app crash
+    await repo.wipeAllTempDecryptedFiles();
+
+    // 4. Apply FLAG_SECURE on launch based on user preference
     await secSettings.applyInitialSecuritySettings();
 
     setState(() {

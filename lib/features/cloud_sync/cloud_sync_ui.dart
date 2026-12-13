@@ -170,7 +170,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   Future<void> _syncLocalVaultToCloud() async {
     setState(() => _isLoading = true);
     try {
-      final localFiles = await widget.vaultService.getLocalGallery();
+      final localFiles = await widget.vaultService.getAllActiveFiles(); // Fixed: Get all files including those inside folders
       int uploadedCount = 0;
 
       for (VaultFile vaultFile in localFiles) {
