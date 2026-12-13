@@ -852,10 +852,10 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                   ),
                   subtitle: const Text('Raw hash files stored on Google Drive', style: TextStyle(fontSize: 11, color: Colors.white38)),
                   children: [
-                    ListView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: _cloudFiles.length,
+                    SizedBox(
+                      height: 350,
+                      child: ListView.builder(
+                        itemCount: _cloudFiles.length,
                       itemBuilder: (context, index) {
                         final file = _cloudFiles[index];
                         final isSelected = _selectedIds.contains(file.id);
@@ -888,9 +888,10 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                         );
                       },
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
+            ),
           ],
         ),
       ),
