@@ -1450,45 +1450,30 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
           ),
         ],
       ),
-      body: NotificationListener<ScrollNotification>(
-        onNotification: (notification) {
-          if (notification is ScrollEndNotification) {
-            final page = _pageController.page?.round();
-            if (page != null && page != _currentIndex) {
-              setState(() {
-                _currentIndex = page;
-              });
-            }
-            _updatePreFetchWindow(_currentIndex);
-          }
-          return false;
+      body: PageView.builder(
+        controller: _pageController,
+        allowImplicitScrolling: true,
+        onPageChanged: (index) {
+          setState(() {
+            _currentIndex = index;
+          });
+          Future.microtask(() => _updatePreFetchWindow(index));
         },
-        child: PageView.builder(
-          controller: _pageController,
-          allowImplicitScrolling: true,
-          onPageChanged: (index) {
-            if (_currentIndex != index) {
-              setState(() {
-                _currentIndex = index;
-              });
-            }
-          },
-          itemCount: _currentFiles.length,
-          itemBuilder: (context, index) {
-            final file = _currentFiles[index];
-            final tempFile = _decryptedCache[index];
-            final isLoading = _loadingState[index] == true;
+        itemCount: _currentFiles.length,
+        itemBuilder: (context, index) {
+          final file = _currentFiles[index];
+          final tempFile = _decryptedCache[index];
+          final isLoading = _loadingState[index] == true;
 
-            return _FileViewerItem(
-              key: ValueKey(file.encryptedFileName),
-              vaultFile: file,
-              tempFile: tempFile,
-              isLoading: isLoading,
-              vaultService: widget.vaultService,
-              masterPassword: widget.masterPassword,
-            );
-          },
-        ),
+          return _FileViewerItem(
+            key: ValueKey(file.encryptedFileName),
+            vaultFile: file,
+            tempFile: tempFile,
+            isLoading: isLoading,
+            vaultService: widget.vaultService,
+            masterPassword: widget.masterPassword,
+          );
+        },
       ),
     );
   }
@@ -1515,22 +1500,52 @@ class _FileViewerItem extends StatefulWidget {
 }
 
 class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObserver {
+  File? _selfDecryptedFile;
   VideoPlayerController? _videoController;
   bool _isVideoInitialized = false;
+  bool _isError = false;
+
+  File? get _activeFile => widget.tempFile ?? _selfDecryptedFile;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (widget.tempFile != null && widget.vaultFile.category == VaultFileCategory.video) {
-      _initVideoPlayer();
+    if (widget.tempFile != null) {
+      if (widget.vaultFile.category == VaultFileCategory.video) {
+        _initVideoPlayer();
+      }
+    } else {
+      _decryptSelf();
+    }
+  }
+
+  Future<void> _decryptSelf() async {
+    try {
+      final temp = await widget.vaultService.decryptForViewing(
+        vaultFile: widget.vaultFile,
+        password: widget.masterPassword,
+      );
+      if (mounted) {
+        setState(() {
+          _selfDecryptedFile = temp;
+        });
+        if (widget.vaultFile.category == VaultFileCategory.video) {
+          _initVideoPlayer();
+        }
+      } else {
+        await widget.vaultService.secureCleanup(temp);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _isError = true);
     }
   }
 
   @override
   void didUpdateWidget(_FileViewerItem oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.tempFile != null && oldWidget.tempFile == null && widget.vaultFile.category == VaultFileCategory.video) {
+    final active = _activeFile;
+    if (active != null && _videoController == null && widget.vaultFile.category == VaultFileCategory.video) {
       _initVideoPlayer();
     }
   }
@@ -1545,8 +1560,9 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
   }
 
   Future<void> _initVideoPlayer() async {
-    if (widget.tempFile == null) return;
-    _videoController = VideoPlayerController.file(widget.tempFile!);
+    final active = _activeFile;
+    if (active == null) return;
+    _videoController = VideoPlayerController.file(active);
     await _videoController!.initialize();
     if (mounted) {
       setState(() => _isVideoInitialized = true);
@@ -1559,16 +1575,24 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
     WidgetsBinding.instance.removeObserver(this);
     _videoController?.dispose();
     _videoController = null;
+    if (_selfDecryptedFile != null) {
+      final fileToClean = _selfDecryptedFile!;
+      _selfDecryptedFile = null;
+      Future.delayed(const Duration(milliseconds: 50), () async {
+        await widget.vaultService.secureCleanup(fileToClean);
+      });
+    }
     super.dispose();
   }
 
   Future<void> _openWithSystemApp() async {
-    if (widget.tempFile == null) return;
+    final active = _activeFile;
+    if (active == null) return;
     try {
       final secSettings = widget.vaultService.securitySettingsService;
       if (secSettings != null) secSettings.isIntentionalBackground = true;
 
-      await OpenFilex.open(widget.tempFile!.path);
+      await OpenFilex.open(active.path);
 
       if (secSettings != null) secSettings.isIntentionalBackground = false;
     } catch (e) {
@@ -1582,7 +1606,15 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
 
   @override
   Widget build(BuildContext context) {
-    if (widget.tempFile == null || widget.isLoading) {
+    final active = _activeFile;
+
+    if (_isError) {
+      return const Center(
+        child: Text('Failed to decrypt file', style: TextStyle(color: Colors.redAccent)),
+      );
+    }
+
+    if (active == null) {
       return const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)));
     }
 
@@ -1592,7 +1624,7 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
       return InteractiveViewer(
         child: Center(
           child: Image.file(
-            widget.tempFile!,
+            active,
             gaplessPlayback: true,
             fit: BoxFit.contain,
           ),
