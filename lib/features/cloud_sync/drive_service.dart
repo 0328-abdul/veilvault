@@ -123,16 +123,28 @@ class DriveService {
     });
   }
 
-  /// Lists all encrypted backups present in the Google Drive appDataFolder.
+  /// Lists all encrypted backups present in the Google Drive appDataFolder with full pagination support.
   Future<List<drive.File>> listEncryptedBackups() async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
-    final fileList = await _driveApi!.files.list(
-      spaces: 'appDataFolder',
-      $fields: 'files(id, name, size, createdTime)',
-    );
+    final List<drive.File> allFiles = [];
+    String? pageToken;
 
-    return fileList.files ?? [];
+    do {
+      final fileList = await _driveApi!.files.list(
+        spaces: 'appDataFolder',
+        $fields: 'nextPageToken, files(id, name, size, createdTime)',
+        pageToken: pageToken,
+        pageSize: 1000,
+      );
+
+      if (fileList.files != null) {
+        allFiles.addAll(fileList.files!);
+      }
+      pageToken = fileList.nextPageToken;
+    } while (pageToken != null && pageToken.isNotEmpty);
+
+    return allFiles;
   }
 
   /// Downloads an encrypted file from Google Drive to a local file destination with 3-retry resilience.

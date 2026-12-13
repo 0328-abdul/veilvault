@@ -619,7 +619,10 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       if (mounted) {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to decrypt: $e')),
+          const SnackBar(
+            content: Text('Failed to decrypt. If restored from Cloud, ensure your Master Password matches the original device.'),
+            duration: Duration(seconds: 5),
+          ),
         );
       }
     }

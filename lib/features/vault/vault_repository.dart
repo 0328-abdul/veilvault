@@ -111,10 +111,27 @@ class VaultRepository {
   Future<void> replaceDatabaseWithFile(File newDbFile) async {
     final dbPath = await _db.getDbPath();
     await _db.close();
+
     final currentDbFile = File(dbPath);
+    final walFile = File('$dbPath-wal');
+    final shmFile = File('$dbPath-shm');
+
     if (await currentDbFile.exists()) {
-      await currentDbFile.delete();
+      try {
+        await currentDbFile.delete();
+      } catch (_) {}
     }
+    if (await walFile.exists()) {
+      try {
+        await walFile.delete();
+      } catch (_) {}
+    }
+    if (await shmFile.exists()) {
+      try {
+        await shmFile.delete();
+      } catch (_) {}
+    }
+
     await newDbFile.copy(dbPath);
   }
 
