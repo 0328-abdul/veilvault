@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:gal/gal.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
@@ -452,6 +451,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
 
     int currentProgress = 0;
     final isMoveMode = mode == 'move';
+
+    if (!mounted) return;
 
     showDialog(
       context: context,

@@ -37,6 +37,7 @@ dependencies:
   gal: ^3.0.1
   receive_sharing_intent: 1.8.0
   open_filex: ^5.0.0
+  http: ^1.7.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

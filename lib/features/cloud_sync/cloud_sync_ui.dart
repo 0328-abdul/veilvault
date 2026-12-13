@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import '../../models/vault_file.dart';
@@ -16,7 +15,7 @@ class CloudSyncScreen extends StatefulWidget {
   });
 
   @override
-  _CloudSyncScreenState createState() => _CloudSyncScreenState();
+  State<CloudSyncScreen> createState() => _CloudSyncScreenState();
 }
 
 class _CloudSyncScreenState extends State<CloudSyncScreen> {

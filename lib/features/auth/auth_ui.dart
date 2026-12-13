@@ -12,7 +12,7 @@ class AuthScreen extends StatefulWidget {
   });
 
   @override
-  _AuthScreenState createState() => _AuthScreenState();
+  State<AuthScreen> createState() => _AuthScreenState();
 }
 
 class _AuthScreenState extends State<AuthScreen> {
