@@ -167,25 +167,69 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _syncLocalVaultToCloud() async {
-    setState(() => _isLoading = true);
-    try {
-      final localFiles = await widget.vaultService.getAllActiveFiles(); // Get all active encrypted files
+    final localFiles = await widget.vaultService.getAllActiveFiles(); 
 
-      // 1. Fetch cloud files for Delta Sync comparison
+    if (!mounted) return;
+
+    int uploadedCount = 0;
+    int skippedCount = 0;
+    
+    // Progress Stream for Live Dialog Update
+    final progressStream = StreamController<double>();
+    bool isSyncing = true;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.cloud_upload, color: Color(0xFFFFD700)),
+            SizedBox(width: 10),
+            Text('Syncing to Drive...'),
+          ],
+        ),
+        content: StreamBuilder<double>(
+          stream: progressStream.stream,
+          initialData: 0.0,
+          builder: (context, snapshot) {
+            final progress = snapshot.data ?? 0.0;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(
+                  value: progress,
+                  color: const Color(0xFFFFD700),
+                  backgroundColor: Colors.white12,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Uploading missing files: $uploadedCount of ${localFiles.length}\nSkipped: $skippedCount',
+                  style: const TextStyle(color: Colors.white70),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    try {
       final cloudFiles = await widget.driveService.listEncryptedBackups();
       final Set<String> cloudFileNames = cloudFiles.map((e) => e.name ?? '').toSet();
 
-      int uploadedCount = 0;
-      int skippedCount = 0;
-
-      // 2. Upload SQLite Database for Folder Hierarchy Sync
       final dbFile = await widget.vaultService.getDatabaseFile();
       if (dbFile != null && await dbFile.exists()) {
         await widget.driveService.uploadDatabaseBackup(dbFile);
       }
 
-      // 3. Upload missing encrypted blobs (Delta Sync)
+      int processed = 0;
       for (VaultFile vaultFile in localFiles) {
+        if (!isSyncing) break; // If somehow stopped
+
         if (!cloudFileNames.contains(vaultFile.encryptedFileName)) {
           final encryptedFile = await widget.vaultService.getEncryptedFile(vaultFile);
           if (encryptedFile != null && await encryptedFile.exists()) {
@@ -195,6 +239,10 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         } else {
           skippedCount++;
         }
+        
+        processed++;
+        await Future.delayed(const Duration(milliseconds: 10)); // Yield to UI
+        progressStream.add(processed / localFiles.length);
       }
 
       await _loadCloudBackups();
@@ -204,7 +252,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     } catch (e) {
       setState(() => _statusMessage = 'Sync error: $e');
     } finally {
-      setState(() => _isLoading = false);
+      isSyncing = false;
+      progressStream.close();
+      if (mounted) Navigator.of(context, rootNavigator: true).pop(); // Close dialog
     }
   }
 
