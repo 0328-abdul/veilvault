@@ -30,6 +30,19 @@ class DriveService {
   GoogleSignInAccount? get currentUser => _currentUser;
   bool get isSignedIn => _currentUser != null;
 
+  Future<T> _withRetry<T>(Future<T> Function() action, {int maxAttempts = 3}) async {
+    int attempts = 0;
+    while (true) {
+      try {
+        attempts++;
+        return await action();
+      } catch (e) {
+        if (attempts >= maxAttempts) rethrow;
+        await Future.delayed(Duration(seconds: attempts * 2));
+      }
+    }
+  }
+
   /// Signs in the user with Google OAuth 2.0.
   Future<bool> signIn() async {
     try {
@@ -57,57 +70,57 @@ class DriveService {
   Future<drive.File> uploadDatabaseBackup(File dbFile) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
-    // 1. Check if DB already exists on Drive
-    final existingFiles = await _driveApi!.files.list(
-      spaces: 'appDataFolder',
-      q: "name = 'vault.db'",
-      $fields: 'files(id)',
-    );
-
-    final media = drive.Media(
-      dbFile.openRead(),
-      await dbFile.length(),
-    );
-
-    if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
-      // Update existing DB
-      final fileId = existingFiles.files!.first.id!;
-      return await _driveApi!.files.update(
-        drive.File(),
-        fileId,
-        uploadMedia: media,
+    return await _withRetry(() async {
+      final existingFiles = await _driveApi!.files.list(
+        spaces: 'appDataFolder',
+        q: "name = 'vault.db'",
+        $fields: 'files(id)',
       );
-    } else {
-      // Create new DB file
+
+      final media = drive.Media(
+        dbFile.openRead(),
+        await dbFile.length(),
+      );
+
+      if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
+        final fileId = existingFiles.files!.first.id!;
+        return await _driveApi!.files.update(
+          drive.File(),
+          fileId,
+          uploadMedia: media,
+        );
+      } else {
+        final driveFile = drive.File()
+          ..name = 'vault.db'
+          ..parents = ['appDataFolder'];
+        return await _driveApi!.files.create(
+          driveFile,
+          uploadMedia: media,
+        );
+      }
+    });
+  }
+
+  /// Uploads an ENCRYPTED file blob to the private Google Drive appDataFolder with 3-retry resilience.
+  Future<drive.File> uploadEncryptedFile(File encryptedFile) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    return await _withRetry(() async {
+      final fileName = p.basename(encryptedFile.path);
       final driveFile = drive.File()
-        ..name = 'vault.db'
+        ..name = fileName
         ..parents = ['appDataFolder'];
+
+      final media = drive.Media(
+        encryptedFile.openRead(),
+        await encryptedFile.length(),
+      );
+
       return await _driveApi!.files.create(
         driveFile,
         uploadMedia: media,
       );
-    }
-  }
-
-  /// Uploads an ENCRYPTED file blob to the private Google Drive appDataFolder.
-  /// Zero-knowledge guarantee: Only binary encrypted blobs touch the network.
-  Future<drive.File> uploadEncryptedFile(File encryptedFile) async {
-    if (_driveApi == null) throw Exception('Google Drive is not connected');
-
-    final fileName = p.basename(encryptedFile.path);
-    final driveFile = drive.File()
-      ..name = fileName
-      ..parents = ['appDataFolder'];
-
-    final media = drive.Media(
-      encryptedFile.openRead(),
-      await encryptedFile.length(),
-    );
-
-    return await _driveApi!.files.create(
-      driveFile,
-      uploadMedia: media,
-    );
+    });
   }
 
   /// Lists all encrypted backups present in the Google Drive appDataFolder.
@@ -122,22 +135,24 @@ class DriveService {
     return fileList.files ?? [];
   }
 
-  /// Downloads an encrypted file from Google Drive to a local file destination.
+  /// Downloads an encrypted file from Google Drive to a local file destination with 3-retry resilience.
   Future<void> downloadEncryptedFile({
     required String fileId,
     required File destinationFile,
   }) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
-    final drive.Media media = await _driveApi!.files.get(
-      fileId,
-      downloadOptions: drive.DownloadOptions.fullMedia,
-    ) as drive.Media;
+    await _withRetry(() async {
+      final drive.Media media = await _driveApi!.files.get(
+        fileId,
+        downloadOptions: drive.DownloadOptions.fullMedia,
+      ) as drive.Media;
 
-    final outSink = destinationFile.openWrite();
-    await outSink.addStream(media.stream);
-    await outSink.flush();
-    await outSink.close();
+      final outSink = destinationFile.openWrite();
+      await outSink.addStream(media.stream);
+      await outSink.flush();
+      await outSink.close();
+    });
   }
 
   /// Deletes a cloud backup from Google Drive.

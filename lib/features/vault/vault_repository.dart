@@ -101,6 +101,23 @@ class VaultRepository {
     return await _db.readTrashFiles();
   }
 
+  Future<void> autoPurgeOldTrash({Duration maxAge = const Duration(days: 30)}) async {
+    final oldFiles = await _db.readOldTrashFiles(maxAge);
+    for (var file in oldFiles) {
+      await deleteFilePermanently(file);
+    }
+  }
+
+  Future<void> replaceDatabaseWithFile(File newDbFile) async {
+    final dbPath = await _db.getDbPath();
+    await _db.close();
+    final currentDbFile = File(dbPath);
+    if (await currentDbFile.exists()) {
+      await currentDbFile.delete();
+    }
+    await newDbFile.copy(dbPath);
+  }
+
   Future<void> softDeleteFile(VaultFile vaultFile) async {
     if (vaultFile.id != null) {
       await _db.softDelete(vaultFile.id!);
@@ -160,5 +177,9 @@ class VaultRepository {
         await tempFile.delete();
       } catch (_) {}
     }
+  }
+
+  Future<File?> getDatabaseFile() async {
+    return await _db.getDatabaseFile();
   }
 }

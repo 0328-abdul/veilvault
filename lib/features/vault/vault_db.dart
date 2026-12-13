@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../../models/vault_file.dart';
@@ -118,8 +119,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
   Future<int> softDeleteFolder(int id) async {
     final db = await instance.database;
     final now = DateTime.now().toIso8601String();
-    
-    // 1. Mark the folder itself as deleted
+
     await db.update(
       'vault_folders',
       {'isDeleted': 1},
@@ -127,7 +127,6 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       whereArgs: [id],
     );
 
-    // 2. Mark all files directly inside this folder as deleted
     await db.update(
       'vault_files',
       {
@@ -138,7 +137,6 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       whereArgs: [id],
     );
 
-    // 3. Find and recursively delete all nested subfolders and their files
     final subfolders = await db.query(
       'vault_folders',
       columns: ['id'],
@@ -148,7 +146,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
     for (var sub in subfolders) {
       final subId = sub['id'] as int;
-      await softDeleteFolder(subId); // recursive call
+      await softDeleteFolder(subId);
     }
 
     return 1;
@@ -214,6 +212,17 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     return result.map((json) => VaultFile.fromMap(json)).toList();
   }
 
+  Future<List<VaultFile>> readOldTrashFiles(Duration maxAge) async {
+    final db = await instance.database;
+    final cutoff = DateTime.now().subtract(maxAge).toIso8601String();
+    final result = await db.query(
+      'vault_files',
+      where: 'isDeleted = 1 AND deletedAt <= ?',
+      whereArgs: [cutoff],
+    );
+    return result.map((json) => VaultFile.fromMap(json)).toList();
+  }
+
   Future<int> softDelete(int id) async {
     final db = await instance.database;
     return await db.update(
@@ -252,5 +261,20 @@ CREATE TABLE IF NOT EXISTS vault_folders (
   Future<void> close() async {
     final db = await instance.database;
     db.close();
+    _database = null;
+  }
+
+  Future<String> getDbPath() async {
+    final dbPath = await getDatabasesPath();
+    return join(dbPath, 'vault.db');
+  }
+
+  Future<File?> getDatabaseFile() async {
+    final path = await getDbPath();
+    final file = File(path);
+    if (await file.exists()) {
+      return file;
+    }
+    return null;
   }
 }

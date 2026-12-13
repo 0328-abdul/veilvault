@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:path/path.dart' as p;
+import 'package:googleapis/drive/v3.dart' as drive;
 import '../../models/vault_file.dart';
 import '../../models/vault_folder.dart';
 import '../cloud_sync/drive_service.dart';
@@ -103,6 +104,10 @@ class VaultService {
     return await _repository.getAllActiveFiles();
   }
 
+  Future<void> autoPurgeOldTrash() async {
+    await _repository.autoPurgeOldTrash();
+  }
+
   Future<void> exportToGallery({
     required VaultFile vaultFile,
     required String password,
@@ -123,6 +128,46 @@ class VaultService {
       }
     } finally {
       await secureCleanup(tempFile);
+    }
+  }
+
+  Future<void> restoreFullVaultFromCloud({required DriveService driveService}) async {
+    final tempDirPath = await _repository.tempDecryptedDirectoryPath;
+    final tempDbFile = File(p.join(tempDirPath, 'temp_vault.db'));
+
+    try {
+      // 1. Download database backup from Google Drive
+      await driveService.restoreDatabaseBackup(tempDbFile);
+
+      // 2. Replace local SQLite DB with downloaded DB
+      await _repository.replaceDatabaseWithFile(tempDbFile);
+
+      // 3. Query all active files from restored DB and download any missing encrypted blobs
+      final restoredFiles = await _repository.getAllActiveFiles();
+      final cloudFiles = await driveService.listEncryptedBackups();
+
+      for (var vaultFile in restoredFiles) {
+        final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
+        if (localEncrypted == null || !await localEncrypted.exists()) {
+          final driveFile = cloudFiles.firstWhere(
+            (f) => f.name == vaultFile.encryptedFileName,
+            orElse: () => drive.File(),
+          );
+          if (driveFile.id != null) {
+            final newEncrypted = await _repository.createEmptyEncryptedFile();
+            await driveService.downloadEncryptedFile(
+              fileId: driveFile.id!,
+              destinationFile: newEncrypted,
+            );
+          }
+        }
+      }
+    } finally {
+      if (await tempDbFile.exists()) {
+        try {
+          await tempDbFile.delete();
+        } catch (_) {}
+      }
     }
   }
 
@@ -207,5 +252,9 @@ class VaultService {
 
   Future<void> deletePermanently(VaultFile vaultFile) async {
     await _repository.deleteFilePermanently(vaultFile);
+  }
+
+  Future<File?> getDatabaseFile() async {
+    return await _repository.getDatabaseFile();
   }
 }

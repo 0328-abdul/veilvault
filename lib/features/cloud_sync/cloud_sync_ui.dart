@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import '../../models/vault_file.dart';
@@ -23,6 +24,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   final Set<String> _selectedIds = {};
   bool _isLoading = false;
   bool _isSelectionMode = false;
+  bool _hasDatabaseBackup = false;
   String? _statusMessage;
 
   @override
@@ -55,6 +57,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
       _cloudFiles = [];
       _selectedIds.clear();
       _isSelectionMode = false;
+      _hasDatabaseBackup = false;
       _statusMessage = 'Signed out';
     });
   }
@@ -63,8 +66,12 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     setState(() => _isLoading = true);
     try {
       final files = await widget.driveService.listEncryptedBackups();
+      final hasDb = files.any((f) => f.name == 'vault.db');
+      final blobsOnly = files.where((f) => f.name != 'vault.db').toList();
+
       setState(() {
-        _cloudFiles = files;
+        _hasDatabaseBackup = hasDb;
+        _cloudFiles = blobsOnly;
         _selectedIds.clear();
         _isSelectionMode = false;
         _statusMessage = null;
@@ -102,6 +109,42 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         _isSelectionMode = true;
       }
     });
+  }
+
+  Future<void> _restoreFullVaultStructureAndFiles() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Restore Entire Vault Structure?'),
+        content: const Text(
+          'This will download the cloud database (Vault Folders & Metadata) and sync all missing encrypted files from Google Drive.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFFD700), foregroundColor: Colors.black),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Restore Full Vault'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true) {
+      setState(() => _isLoading = true);
+      try {
+        await widget.vaultService.restoreFullVaultFromCloud(driveService: widget.driveService);
+        await _loadCloudBackups();
+        setState(() => _statusMessage = 'Successfully restored full vault structure & missing files from Google Drive!');
+      } catch (e) {
+        setState(() => _statusMessage = 'Full restore error: $e');
+      } finally {
+        setState(() => _isLoading = false);
+      }
+    }
   }
 
   Future<void> _batchRestoreCloudBackups() async {
@@ -167,16 +210,14 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _syncLocalVaultToCloud() async {
-    final localFiles = await widget.vaultService.getAllActiveFiles(); 
+    final localFiles = await widget.vaultService.getAllActiveFiles();
 
     if (!mounted) return;
 
     int uploadedCount = 0;
     int skippedCount = 0;
-    
-    // Progress Stream for Live Dialog Update
+
     final progressStream = StreamController<double>();
-    bool isSyncing = true;
 
     showDialog(
       context: context,
@@ -228,8 +269,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
 
       int processed = 0;
       for (VaultFile vaultFile in localFiles) {
-        if (!isSyncing) break; // If somehow stopped
-
         if (!cloudFileNames.contains(vaultFile.encryptedFileName)) {
           final encryptedFile = await widget.vaultService.getEncryptedFile(vaultFile);
           if (encryptedFile != null && await encryptedFile.exists()) {
@@ -239,9 +278,9 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         } else {
           skippedCount++;
         }
-        
+
         processed++;
-        await Future.delayed(const Duration(milliseconds: 10)); // Yield to UI
+        await Future.delayed(const Duration(milliseconds: 10));
         progressStream.add(processed / localFiles.length);
       }
 
@@ -252,9 +291,8 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     } catch (e) {
       setState(() => _statusMessage = 'Sync error: $e');
     } finally {
-      isSyncing = false;
       progressStream.close();
-      if (mounted) Navigator.of(context, rootNavigator: true).pop(); // Close dialog
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
     }
   }
 
@@ -332,7 +370,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
         padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
-            // Header card
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -378,25 +415,53 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                 ),
               )
             else
-              Row(
+              Column(
                 children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: _isLoading ? null : _syncLocalVaultToCloud,
-                      icon: const Icon(Icons.cloud_upload),
-                      label: const Text('Sync Vault'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFFFFD700),
-                        foregroundColor: Colors.black,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: _isLoading ? null : _syncLocalVaultToCloud,
+                          icon: const Icon(Icons.cloud_upload),
+                          label: const Text('Sync Vault'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFD700),
+                            foregroundColor: Colors.black,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      OutlinedButton.icon(
+                        onPressed: _handleSignOut,
+                        icon: const Icon(Icons.logout, color: Colors.redAccent),
+                        label: const Text('Disconnect', style: TextStyle(color: Colors.redAccent)),
+                      ),
+                    ],
+                  ),
+                  if (_hasDatabaseBackup) ...[
+                    const SizedBox(height: 12),
+                    Card(
+                      color: const Color(0xFF1E2A1E),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: const BorderSide(color: Color(0xFFFFD700), width: 1),
+                      ),
+                      child: ListTile(
+                        leading: const Icon(Icons.folder_special, color: Color(0xFFFFD700)),
+                        title: const Text('Cloud Vault Structure Backup Found'),
+                        subtitle: const Text('Contains folders hierarchy & metadata index'),
+                        trailing: ElevatedButton.icon(
+                          onPressed: _isLoading ? null : _restoreFullVaultStructureAndFiles,
+                          icon: const Icon(Icons.settings_backup_restore, size: 18),
+                          label: const Text('Restore Full Vault'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFD700),
+                            foregroundColor: Colors.black,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  OutlinedButton.icon(
-                    onPressed: _handleSignOut,
-                    icon: const Icon(Icons.logout, color: Colors.redAccent),
-                    label: const Text('Disconnect', style: TextStyle(color: Colors.redAccent)),
-                  ),
+                  ],
                 ],
               ),
             if (_statusMessage != null) ...[
@@ -407,7 +472,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
             const Align(
               alignment: Alignment.centerLeft,
               child: Text(
-                'Cloud Backups',
+                'Encrypted File Blobs',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
             ),
@@ -419,7 +484,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                       ? Center(
                           child: Text(
                             isSignedIn
-                                ? 'No cloud backups found.'
+                                ? 'No file blobs found in cloud.'
                                 : 'Connect your account to view cloud backups.',
                             style: const TextStyle(color: Colors.white54),
                           ),

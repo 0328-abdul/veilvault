@@ -39,15 +39,19 @@ class _VeilVaultAppState extends State<VeilVaultApp> {
     final encryptor = FileEncryptor(sodium);
     final repo = VaultRepository();
     final secSettings = SecuritySettingsService();
+    final vaultServ = VaultService(encryptor, repo);
 
     // 3. Clean up any leftover decrypted temp files from a previous app crash
     await repo.wipeAllTempDecryptedFiles();
 
-    // 4. Apply FLAG_SECURE on launch based on user preference
+    // 4. Auto-purge Recycle Bin items older than 30 days
+    await vaultServ.autoPurgeOldTrash();
+
+    // 5. Apply FLAG_SECURE on launch based on user preference
     await secSettings.applyInitialSecuritySettings();
 
     setState(() {
-      _vaultService = VaultService(encryptor, repo);
+      _vaultService = vaultServ;
       _authService = AuthService(sodium: sodium);
       _driveService = DriveService();
       _securitySettingsService = secSettings;
