@@ -1308,7 +1308,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
     if (index < 0 || index >= _currentFiles.length) return;
     final vaultFile = _currentFiles[index];
 
-    // Evict old cache items if cache size exceeds 3 items (keep window [index-1, index, index+1])
+    // Evict old cache items outside 3-item active window [index-1, index, index+1]
     final activeWindow = {index - 1, index, index + 1};
     final cachedKeys = List<int>.from(_decryptedCache.keys);
     for (var k in cachedKeys) {
@@ -1321,36 +1321,62 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
       }
     }
 
-    if (_decryptedCache.containsKey(index) || _loadingIndices.contains(index)) {
-      return;
+    if (!_decryptedCache.containsKey(index) && !_loadingIndices.contains(index)) {
+      _loadingIndices.add(index);
+      if (mounted) setState(() {});
+
+      try {
+        final tempFile = await widget.vaultService.decryptForViewing(
+          vaultFile: vaultFile,
+          password: widget.masterPassword,
+        );
+
+        if (mounted && (_currentIndex - index).abs() <= 1) {
+          setState(() {
+            _decryptedCache[index] = tempFile;
+          });
+        } else {
+          await widget.vaultService.secureCleanup(tempFile);
+        }
+      } catch (_) {
+      } finally {
+        _loadingIndices.remove(index);
+        if (mounted) setState(() {});
+      }
     }
 
-    _loadingIndices.add(index);
-    if (mounted) setState(() {});
+    // Pre-fetch both adjacent neighbors [index+1, index-1] for instant 2-way swiping
+    final neighbors = [index + 1, index - 1];
+    for (var nIdx in neighbors) {
+      if (nIdx >= 0 && nIdx < _currentFiles.length) {
+        if (!_decryptedCache.containsKey(nIdx) && !_loadingIndices.contains(nIdx)) {
+          _loadNeighborQuietly(nIdx);
+        }
+      }
+    }
+  }
 
+  Future<void> _loadNeighborQuietly(int nIdx) async {
+    if (nIdx < 0 || nIdx >= _currentFiles.length) return;
+    if (_decryptedCache.containsKey(nIdx) || _loadingIndices.contains(nIdx)) return;
+
+    _loadingIndices.add(nIdx);
     try {
       final tempFile = await widget.vaultService.decryptForViewing(
-        vaultFile: vaultFile,
+        vaultFile: _currentFiles[nIdx],
         password: widget.masterPassword,
       );
-
-      if (mounted && (_currentIndex - index).abs() <= 1) {
+      if (mounted && (_currentIndex - nIdx).abs() <= 1) {
         setState(() {
-          _decryptedCache[index] = tempFile;
+          _decryptedCache[nIdx] = tempFile;
         });
       } else {
         await widget.vaultService.secureCleanup(tempFile);
       }
     } catch (_) {
     } finally {
-      _loadingIndices.remove(index);
+      _loadingIndices.remove(nIdx);
       if (mounted) setState(() {});
-    }
-
-    // Quietly pre-fetch next page sequentially ONLY after current page finishes loading
-    final nextIdx = index + 1;
-    if (nextIdx < _currentFiles.length && !_decryptedCache.containsKey(nextIdx) && !_loadingIndices.contains(nextIdx)) {
-      _loadSingleFile(nextIdx);
     }
   }
 
