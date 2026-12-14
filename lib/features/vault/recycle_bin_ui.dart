@@ -110,10 +110,111 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     if (confirmed == true) {
       for (var file in _trashFiles) {
         if (file.id != null && _selectedIds.contains(file.id)) {
-          await widget.vaultService.deletePermanently(file);
+          await widget.vaultService.deletePermanently(file, driveService: widget.driveService);
         }
       }
       await _loadTrash();
+    }
+  }
+
+  Future<void> _emptyAllTrash() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        title: const Text('Empty Recycle Bin?'),
+        content: const Text('Are you sure you want to permanently delete ALL items in the Recycle Bin? This action cannot be undone.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Empty Recycle Bin'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      if (!mounted) return;
+
+      final progressNotifier = ValueNotifier<Map<String, dynamic>>({
+        'processed': 0,
+        'total': 1,
+      });
+
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E1E1E),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.delete_sweep, color: Colors.redAccent),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text('Emptying Recycle Bin...', overflow: TextOverflow.ellipsis),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: ValueListenableBuilder<Map<String, dynamic>>(
+              valueListenable: progressNotifier,
+              builder: (context, val, child) {
+                final processed = val['processed'] as int? ?? 0;
+                final total = val['total'] as int? ?? 1;
+                final double progress = total > 0 ? (processed / total).clamp(0.0, 1.0) : 0.0;
+
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      value: progress,
+                      color: Colors.redAccent,
+                      backgroundColor: Colors.white12,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Permanently deleting $processed of $total item(s)...',
+                      style: const TextStyle(color: Colors.white70),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      try {
+        await widget.vaultService.emptyAllTrashPermanently(
+          onProgress: (processed, total) {
+            progressNotifier.value = {
+              'processed': processed,
+              'total': total,
+            };
+          },
+        );
+        await _loadTrash();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Recycle Bin emptied completely.')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Error emptying trash: $e')),
+          );
+        }
+      } finally {
+        if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      }
     }
   }
 
@@ -149,7 +250,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     );
 
     if (confirmed == true) {
-      await widget.vaultService.deleteFolderPermanently(folder);
+      await widget.vaultService.deleteFolderPermanently(folder, driveService: widget.driveService);
       await _loadTrash();
     }
   }
@@ -186,7 +287,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     );
 
     if (confirmed == true) {
-      await widget.vaultService.deletePermanently(file);
+      await widget.vaultService.deletePermanently(file, driveService: widget.driveService);
       await _loadTrash();
     }
   }
@@ -209,6 +310,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   @override
   Widget build(BuildContext context) {
     final isAllSelected = _trashFiles.isNotEmpty && _selectedIds.length == _trashFiles.length;
+    final hasTrashItems = _trashFolders.isNotEmpty || _trashFiles.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
@@ -239,6 +341,12 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                 ),
               ]
             : [
+                if (hasTrashItems)
+                  IconButton(
+                    icon: const Icon(Icons.delete_sweep, color: Colors.redAccent),
+                    tooltip: 'Empty Recycle Bin',
+                    onPressed: _emptyAllTrash,
+                  ),
                 IconButton(
                   icon: const Icon(Icons.refresh),
                   onPressed: _loadTrash,

@@ -93,7 +93,7 @@ class VaultRepository {
 
   Future<void> deleteFolderPermanently(VaultFolder folder) async {
     if (folder.id != null) {
-      final files = await _db.readActiveFiles(folderId: folder.id);
+      final files = await _db.getAllFilesByFolderRecursive(folder.id!);
       for (var f in files) {
         await deleteFilePermanently(f);
       }
@@ -181,11 +181,31 @@ class VaultRepository {
   Future<void> deleteFilePermanently(VaultFile vaultFile) async {
     final localFile = await getLocalEncryptedFile(vaultFile);
     if (localFile != null && await localFile.exists()) {
-      await localFile.delete();
+      try {
+        await localFile.delete();
+      } catch (_) {}
+    }
+
+    final tempPath = await tempDecryptedDirectoryPath;
+    final tempFile = File(p.join(tempPath, 'temp_${vaultFile.originalName}'));
+    if (await tempFile.exists()) {
+      await secureDeleteTempFile(tempFile);
     }
 
     if (vaultFile.id != null) {
       await _db.deletePermanently(vaultFile.id!);
+    }
+  }
+
+  Future<void> emptyAllTrashPermanently() async {
+    final trashFolders = await getTrashFolders();
+    for (var folder in trashFolders) {
+      await deleteFolderPermanently(folder);
+    }
+
+    final trashFiles = await getTrashFiles();
+    for (var file in trashFiles) {
+      await deleteFilePermanently(file);
     }
   }
 

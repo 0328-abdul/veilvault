@@ -194,15 +194,80 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     );
 
     if (confirm == true) {
-      setState(() => _isLoading = true);
+      if (!mounted) return;
+
+      final progressNotifier = ValueNotifier<Map<String, dynamic>>({
+        'processed': 0,
+        'total': 1,
+        'statusText': 'Downloading vault database metadata...',
+      });
+
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E1E1E),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.settings_backup_restore, color: Color(0xFFFFD700)),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Restoring Vault...',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: ValueListenableBuilder<Map<String, dynamic>>(
+              valueListenable: progressNotifier,
+              builder: (context, val, child) {
+                final processed = val['processed'] as int? ?? 0;
+                final total = val['total'] as int? ?? 1;
+                final statusText = val['statusText'] as String? ?? 'Restoring files...';
+                final double progress = total > 0 ? (processed / total).clamp(0.0, 1.0) : 0.0;
+
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      value: progress,
+                      color: const Color(0xFFFFD700),
+                      backgroundColor: Colors.white12,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      statusText,
+                      style: const TextStyle(color: Colors.white70),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
       try {
-        await widget.vaultService.restoreFullVaultFromCloud(driveService: widget.driveService);
+        await widget.vaultService.restoreFullVaultFromCloud(
+          driveService: widget.driveService,
+          onProgress: (processed, total, statusText) {
+            progressNotifier.value = {
+              'processed': processed,
+              'total': total,
+              'statusText': statusText,
+            };
+          },
+        );
         await _loadCloudBackups();
         setState(() => _statusMessage = 'Successfully restored full vault structure & missing files from Google Drive!');
       } catch (e) {
         setState(() => _statusMessage = 'Full restore error: $e');
       } finally {
-        setState(() => _isLoading = false);
+        if (mounted) Navigator.of(context, rootNavigator: true).pop();
       }
     }
   }
@@ -314,11 +379,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     if (confirmed == true) {
       setState(() => _isLoading = true);
       try {
-        for (var fileId in _selectedIds) {
-          try {
-            await widget.driveService.deleteBackup(fileId);
-          } catch (_) {}
-        }
+        await widget.driveService.deleteBackupsInParallel(_selectedIds.toList());
         await _loadCloudBackups();
         setState(() => _statusMessage = 'Deleted selected cloud backups.');
       } catch (e) {
@@ -370,17 +431,18 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     if (confirmed == true) {
       if (!mounted) return;
 
-      int wipedCount = 0;
-      final files = await widget.driveService.listEncryptedBackups();
-
+      final initialFiles = await widget.driveService.listEncryptedBackups();
       if (!mounted) return;
 
-      if (files.isEmpty) {
+      if (initialFiles.isEmpty) {
         setState(() => _statusMessage = 'No cloud backups found to wipe.');
         return;
       }
 
-      final progressStream = StreamController<double>();
+      final progressNotifier = ValueNotifier<Map<String, int>>({
+        'deleted': 0,
+        'total': initialFiles.length,
+      });
 
       showDialog(
         context: context,
@@ -401,11 +463,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
             ],
           ),
           content: SingleChildScrollView(
-            child: StreamBuilder<double>(
-              stream: progressStream.stream,
-              initialData: 0.0,
-              builder: (context, snapshot) {
-                final progress = snapshot.data ?? 0.0;
+            child: ValueListenableBuilder<Map<String, int>>(
+              valueListenable: progressNotifier,
+              builder: (context, val, child) {
+                final deleted = val['deleted'] ?? 0;
+                final total = val['total'] ?? 1;
+                final double progress = total > 0 ? (deleted / total).clamp(0.0, 1.0) : 0.0;
+
                 return Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -416,7 +480,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                     ),
                     const SizedBox(height: 16),
                     Text(
-                      'Deleted $wipedCount of ${files.length} cloud item(s)...',
+                      'Deleted $deleted of $total cloud item(s)...',
                       style: const TextStyle(color: Colors.white70),
                       textAlign: TextAlign.center,
                     ),
@@ -428,25 +492,25 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         ),
       );
 
+      int totalWiped = 0;
       try {
-        for (int i = 0; i < files.length; i++) {
-          final f = files[i];
-          if (f.id != null) {
-            try {
-              await widget.driveService.deleteBackup(f.id!);
-            } catch (_) {}
-            wipedCount++;
-            await Future.delayed(const Duration(milliseconds: 10));
-            progressStream.add(wipedCount / files.length);
-          }
-        }
-        await _loadCloudBackups();
-        setState(() => _statusMessage = 'Successfully wiped all $wipedCount cloud item(s) from Google Drive.');
+        totalWiped = await widget.driveService.wipeAllAppData(
+          onProgress: (deleted, total) {
+            progressNotifier.value = {
+              'deleted': deleted,
+              'total': total,
+            };
+          },
+        );
       } catch (e) {
         setState(() => _statusMessage = 'Wipe error: $e');
       } finally {
-        progressStream.close();
         if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      }
+
+      await _loadCloudBackups();
+      if (mounted) {
+        setState(() => _statusMessage = 'Successfully wiped all $totalWiped cloud item(s) from Google Drive.');
       }
     }
   }
@@ -787,20 +851,19 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  if (_hasDatabaseBackup)
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: _isLoading ? null : _restoreFullVaultStructureAndFiles,
-                        icon: const Icon(Icons.settings_backup_restore),
-                        label: const Text('Restore Vault'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.white12,
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                        ),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _isLoading || !_hasDatabaseBackup ? null : _restoreFullVaultStructureAndFiles,
+                      icon: const Icon(Icons.settings_backup_restore),
+                      label: const Text('Restore Vault'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _hasDatabaseBackup ? Colors.white12 : Colors.white10,
+                        foregroundColor: _hasDatabaseBackup ? Colors.white : Colors.white38,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
                     ),
+                  ),
                 ],
               ),
               const SizedBox(height: 12),

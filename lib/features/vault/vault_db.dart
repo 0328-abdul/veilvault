@@ -22,7 +22,7 @@ class VaultDatabase {
 
     return await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: _createDB,
       onUpgrade: _onUpgrade,
     );
@@ -53,6 +53,14 @@ CREATE TABLE vault_files (
   folderId INTEGER
 )
 ''');
+
+    await _createIndexes(db);
+  }
+
+  Future<void> _createIndexes(Database db) async {
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_vault_folders_parent_deleted ON vault_folders(parentId, isDeleted)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_vault_files_folder_deleted ON vault_files(folderId, isDeleted)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_vault_files_deleted_at ON vault_files(isDeleted, deletedAt)');
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -73,6 +81,9 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       try {
         await db.execute('ALTER TABLE vault_files ADD COLUMN folderId INTEGER');
       } catch (_) {}
+    }
+    if (oldVersion < 4) {
+      await _createIndexes(db);
     }
   }
 
@@ -124,6 +135,30 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       where: 'id = ?',
       whereArgs: [id],
     );
+  }
+
+  Future<List<VaultFile>> getAllFilesByFolderRecursive(int folderId) async {
+    final db = await instance.database;
+    final List<VaultFile> result = [];
+
+    final fileRows = await db.query(
+      'vault_files',
+      where: 'folderId = ?',
+      whereArgs: [folderId],
+    );
+    result.addAll(fileRows.map((json) => VaultFile.fromMap(json)));
+
+    final subfolderRows = await db.query(
+      'vault_folders',
+      where: 'parentId = ?',
+      whereArgs: [folderId],
+    );
+    for (var sub in subfolderRows) {
+      final subId = sub['id'] as int;
+      result.addAll(await getAllFilesByFolderRecursive(subId));
+    }
+
+    return result;
   }
 
   Future<int> softDeleteFolder(int id) async {

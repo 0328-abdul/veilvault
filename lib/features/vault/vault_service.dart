@@ -101,7 +101,16 @@ class VaultService {
     await _repository.restoreFolderFromTrash(folder);
   }
 
-  Future<void> deleteFolderPermanently(VaultFolder folder) async {
+  Future<void> deleteFolderPermanently(VaultFolder folder, {DriveService? driveService}) async {
+    if (folder.id != null && driveService != null && driveService.isSignedIn) {
+      try {
+        final trashFiles = await _repository.getTrashFiles();
+        final folderFiles = trashFiles.where((f) => f.folderId == folder.id).toList();
+        for (var f in folderFiles) {
+          await _tryDeleteCloudBackup(f, driveService);
+        }
+      } catch (_) {}
+    }
     await _repository.deleteFolderPermanently(folder);
   }
 
@@ -161,32 +170,68 @@ class VaultService {
     }
   }
 
-  Future<void> restoreFullVaultFromCloud({required DriveService driveService}) async {
+  Future<void> restoreFullVaultFromCloud({
+    required DriveService driveService,
+    void Function(int processed, int total, String statusText)? onProgress,
+  }) async {
     final tempDirPath = await _repository.tempDecryptedDirectoryPath;
     final tempDbFile = File(p.join(tempDirPath, 'temp_vault.db'));
 
     try {
+      onProgress?.call(0, 1, 'Downloading vault database metadata...');
+
       await driveService.restoreDatabaseBackup(tempDbFile);
       await _repository.replaceDatabaseWithFile(tempDbFile);
 
+      onProgress?.call(0, 1, 'Listing files from Google Drive...');
       final restoredFiles = await _repository.getAllActiveFiles();
       final cloudFiles = await driveService.listEncryptedBackups();
 
-      for (var vaultFile in restoredFiles) {
-        final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
-        if (localEncrypted == null || !await localEncrypted.exists()) {
-          final driveFile = cloudFiles.firstWhere(
-            (f) => f.name == vaultFile.encryptedFileName,
-            orElse: () => drive.File(),
+      final totalFiles = restoredFiles.length;
+      int processedCount = 0;
+      int downloadedCount = 0;
+      const int batchSize = 4;
+
+      for (int i = 0; i < restoredFiles.length; i += batchSize) {
+        final end = (i + batchSize < restoredFiles.length) ? i + batchSize : restoredFiles.length;
+        final batch = restoredFiles.sublist(i, end);
+
+        await Future.wait(batch.map((vaultFile) async {
+          bool wasDownloaded = false;
+          try {
+            final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
+            if (localEncrypted == null || !await localEncrypted.exists()) {
+              final matchingDriveFiles = cloudFiles.where((f) => f.name == vaultFile.encryptedFileName).toList();
+              
+              if (matchingDriveFiles.isNotEmpty) {
+                matchingDriveFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
+                final driveFile = matchingDriveFiles.first;
+
+                if (driveFile.id != null) {
+                  final vaultPath = await _repository.vaultDirectoryPath;
+                  final destFile = File(p.join(vaultPath, vaultFile.encryptedFileName));
+                  
+                  await driveService.downloadEncryptedFile(
+                    fileId: driveFile.id!,
+                    destinationFile: destFile,
+                  );
+                  wasDownloaded = true;
+                }
+              }
+            }
+          } catch (_) {}
+          
+          processedCount++;
+          if (wasDownloaded) downloadedCount++;
+          
+          onProgress?.call(
+            processedCount,
+            totalFiles == 0 ? 1 : totalFiles,
+            totalFiles == 0
+                ? 'Database restored! No missing files to download.'
+                : 'Processed $processedCount of $totalFiles | Downloaded $downloadedCount',
           );
-          if (driveFile.id != null) {
-            final newEncrypted = await _repository.createEmptyEncryptedFile();
-            await driveService.downloadEncryptedFile(
-              fileId: driveFile.id!,
-              destinationFile: newEncrypted,
-            );
-          }
-        }
+        }));
       }
     } finally {
       if (await tempDbFile.exists()) {
@@ -286,10 +331,12 @@ class VaultService {
           orElse: () => drive.File(),
         );
         if (driveFile.id != null) {
-          final newEncrypted = await _repository.createEmptyEncryptedFile();
+          final vaultPath = await _repository.vaultDirectoryPath;
+          final destFile = File(p.join(vaultPath, vaultFile.encryptedFileName));
+          
           await driveService.downloadEncryptedFile(
             fileId: driveFile.id!,
-            destinationFile: newEncrypted,
+            destinationFile: destFile,
           );
         }
       } catch (_) {}
@@ -297,8 +344,41 @@ class VaultService {
     await _repository.restoreFromTrash(vaultFile);
   }
 
-  Future<void> deletePermanently(VaultFile vaultFile) async {
+  Future<void> _tryDeleteCloudBackup(VaultFile vaultFile, DriveService? driveService) async {
+    if (driveService != null && driveService.isSignedIn) {
+      try {
+        final cloudFiles = await driveService.listEncryptedBackups();
+        final driveFile = cloudFiles.firstWhere(
+          (f) => f.name == vaultFile.encryptedFileName,
+          orElse: () => drive.File(),
+        );
+        if (driveFile.id != null) {
+          await driveService.deleteBackup(driveFile.id!);
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> deletePermanently(VaultFile vaultFile, {DriveService? driveService}) async {
+    await _tryDeleteCloudBackup(vaultFile, driveService);
     await _repository.deleteFilePermanently(vaultFile);
+  }
+
+  Future<void> emptyAllTrashPermanently({
+    void Function(int processed, int total)? onProgress,
+  }) async {
+    final trashFiles = await _repository.getTrashFiles();
+    final trashFolders = await _repository.getTrashFolders();
+    
+    final totalItems = trashFiles.length + trashFolders.length;
+    int processedCount = 0;
+    
+    onProgress?.call(0, totalItems == 0 ? 1 : totalItems);
+
+    await _repository.emptyAllTrashPermanently();
+    
+    processedCount += totalItems;
+    onProgress?.call(processedCount, totalItems == 0 ? 1 : totalItems);
   }
 
   Future<File?> getDatabaseFile() async {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../auth/auth_service.dart';
+import '../cloud_sync/drive_service.dart';
 import '../vault/vault_service.dart';
 import 'security_settings_service.dart';
 
@@ -9,6 +10,7 @@ class SettingsScreen extends StatefulWidget {
   final String masterPassword;
   final VoidCallback onLockVault;
   final VaultService? vaultService;
+  final DriveService? driveService;
 
   const SettingsScreen({
     super.key,
@@ -17,6 +19,7 @@ class SettingsScreen extends StatefulWidget {
     required this.masterPassword,
     required this.onLockVault,
     this.vaultService,
+    this.driveService,
   });
 
   @override

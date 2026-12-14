@@ -86,24 +86,30 @@ class DriveService {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
     return await _withRetry(() async {
-      final existingFiles = await _driveApi!.files.list(
-        spaces: 'appDataFolder',
-        q: "name = 'vault.db'",
-        $fields: 'files(id)',
-      );
+      final allFiles = await listEncryptedBackups();
+      final matchingFiles = allFiles.where((f) => f.name == 'vault.db').toList();
 
       final media = drive.Media(
         dbFile.openRead(),
         await dbFile.length(),
       );
 
-      if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
-        final fileId = existingFiles.files!.first.id!;
-        return await _driveApi!.files.update(
+      if (matchingFiles.isNotEmpty) {
+        matchingFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
+        final fileId = matchingFiles.first.id!;
+        
+        final updated = await _driveApi!.files.update(
           drive.File(),
           fileId,
           uploadMedia: media,
         );
+
+        for (int i = 1; i < matchingFiles.length; i++) {
+          try {
+            await deleteBackup(matchingFiles[i].id!);
+          } catch (_) {}
+        }
+        return updated;
       } else {
         final driveFile = drive.File()
           ..name = 'vault.db'
@@ -122,19 +128,41 @@ class DriveService {
 
     return await _withRetry(() async {
       final fileName = p.basename(encryptedFile.path);
-      final driveFile = drive.File()
-        ..name = fileName
-        ..parents = ['appDataFolder'];
+      
+      final allFiles = await listEncryptedBackups();
+      final matchingFiles = allFiles.where((f) => f.name == fileName).toList();
 
       final media = drive.Media(
         encryptedFile.openRead(),
         await encryptedFile.length(),
       );
 
-      return await _driveApi!.files.create(
-        driveFile,
-        uploadMedia: media,
-      );
+      if (matchingFiles.isNotEmpty) {
+        matchingFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
+        final fileId = matchingFiles.first.id!;
+
+        final updated = await _driveApi!.files.update(
+          drive.File(),
+          fileId,
+          uploadMedia: media,
+        );
+
+        for (int i = 1; i < matchingFiles.length; i++) {
+          try {
+            await deleteBackup(matchingFiles[i].id!);
+          } catch (_) {}
+        }
+        return updated;
+      } else {
+        final driveFile = drive.File()
+          ..name = fileName
+          ..parents = ['appDataFolder'];
+
+        return await _driveApi!.files.create(
+          driveFile,
+          uploadMedia: media,
+        );
+      }
     });
   }
 
@@ -186,6 +214,73 @@ class DriveService {
   Future<void> deleteBackup(String fileId) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
     await _driveApi!.files.delete(fileId);
+  }
+
+  /// Deletes a list of file IDs from Google Drive in parallel batches of 15.
+  Future<void> deleteBackupsInParallel(
+    List<String> fileIds, {
+    void Function(int deletedCount, int totalCount)? onProgress,
+  }) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+    if (fileIds.isEmpty) return;
+
+    int deletedCount = 0;
+    const int concurrencyLimit = 15;
+
+    for (int i = 0; i < fileIds.length; i += concurrencyLimit) {
+      final end = (i + concurrencyLimit < fileIds.length) ? i + concurrencyLimit : fileIds.length;
+      final chunk = fileIds.sublist(i, end);
+
+      await Future.wait(chunk.map((id) async {
+        try {
+          await _driveApi!.files.delete(id);
+        } catch (_) {}
+        deletedCount++;
+        onProgress?.call(deletedCount, fileIds.length);
+      }));
+    }
+  }
+
+  /// Wipes ALL files inside the appDataFolder with multi-pass guarantee.
+  /// Repeatedly lists files and deletes them in parallel until appDataFolder is completely empty.
+  Future<int> wipeAllAppData({
+    void Function(int deletedCount, int totalCount)? onProgress,
+  }) async {
+    if (_driveApi == null) throw Exception('Google Drive is not connected');
+
+    int totalWipedOverall = 0;
+
+    while (true) {
+      final files = await listEncryptedBackups();
+      if (files.isEmpty) break;
+
+      final fileIds = files.map((f) => f.id).whereType<String>().toList();
+      if (fileIds.isEmpty) break;
+
+      int passDeleted = 0;
+      final passTotal = fileIds.length;
+
+      const int concurrencyLimit = 15;
+      for (int i = 0; i < fileIds.length; i += concurrencyLimit) {
+        final end = (i + concurrencyLimit < fileIds.length) ? i + concurrencyLimit : fileIds.length;
+        final chunk = fileIds.sublist(i, end);
+
+        await Future.wait(chunk.map((id) async {
+          try {
+            await _driveApi!.files.delete(id);
+          } catch (_) {}
+          passDeleted++;
+          totalWipedOverall++;
+          onProgress?.call(totalWipedOverall, totalWipedOverall + (passTotal - passDeleted));
+        }));
+      }
+    }
+
+    try {
+      await _driveApi!.files.emptyTrash();
+    } catch (_) {}
+
+    return totalWipedOverall;
   }
 
   /// Downloads the SQLite DB backup from Google Drive and restores it to local storage.
