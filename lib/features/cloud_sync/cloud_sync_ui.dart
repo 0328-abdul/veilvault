@@ -524,6 +524,55 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       return;
     }
 
+    // Overwrite Protection Safeguard:
+    // If Cloud contains significantly more files than local vault, warn user before overwriting cloud database!
+    if (_hasDatabaseBackup) {
+      try {
+        final cloudFiles = await widget.driveService.listEncryptedBackups();
+        final blobsOnly = cloudFiles.where((f) => (f.name ?? '').trim() != 'vault.db').toList();
+
+        if (blobsOnly.length > localFiles.length) {
+          if (!mounted) return;
+          final confirmOverwrite = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              backgroundColor: const Color(0xFF1E1E1E),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              title: const Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, color: Colors.amber),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text('Cloud Backup Detected!'),
+                  ),
+                ],
+              ),
+              content: Text(
+                'Google Drive already contains ${blobsOnly.length} file backups, but your current local vault only has ${localFiles.length} item(s).\n\n'
+                'Syncing now will update your cloud database. Do you want to proceed with Sync, or Cancel and Restore first?',
+                style: const TextStyle(color: Colors.white70),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Cancel & Restore First', style: TextStyle(color: Color(0xFFFFD700))),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('Proceed Sync'),
+                ),
+              ],
+            ),
+          );
+
+          if (confirmOverwrite != true) return;
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+
     int uploadedCount = 0;
     int skippedCount = 0;
     int failedCount = 0;

@@ -180,18 +180,29 @@ class VaultService {
     try {
       onProgress?.call(0, 1, 'Downloading vault database metadata...');
 
-      await driveService.restoreDatabaseBackup(tempDbFile);
-      await _repository.replaceDatabaseWithFile(tempDbFile);
+      try {
+        await driveService.restoreDatabaseBackup(tempDbFile);
+        await _repository.replaceDatabaseWithFile(tempDbFile);
+      } catch (_) {}
 
       onProgress?.call(0, 1, 'Listing files from Google Drive...');
       final restoredFiles = await _repository.getAllActiveFiles();
       final cloudFiles = await driveService.listEncryptedBackups();
 
-      final totalFiles = restoredFiles.length;
+      final Set<String> knownEncryptedNames = restoredFiles.map((f) => f.encryptedFileName).toSet();
       int processedCount = 0;
       int downloadedCount = 0;
+
+      // Identify orphaned .enc blobs on Google Drive (blobs not listed in vault.db)
+      final orphanedDriveFiles = cloudFiles.where((f) {
+        final name = (f.name ?? '').trim();
+        return name != 'vault.db' && !knownEncryptedNames.contains(name);
+      }).toList();
+
+      final totalItemsToProcess = restoredFiles.length + orphanedDriveFiles.length;
       const int batchSize = 4;
 
+      // Phase 1: Download files defined in vault.db
       for (int i = 0; i < restoredFiles.length; i += batchSize) {
         final end = (i + batchSize < restoredFiles.length) ? i + batchSize : restoredFiles.length;
         final batch = restoredFiles.sublist(i, end);
@@ -226,10 +237,46 @@ class VaultService {
           
           onProgress?.call(
             processedCount,
-            totalFiles == 0 ? 1 : totalFiles,
-            totalFiles == 0
+            totalItemsToProcess == 0 ? 1 : totalItemsToProcess,
+            totalItemsToProcess == 0
                 ? 'Database restored! No missing files to download.'
-                : 'Processed $processedCount of $totalFiles | Downloaded $downloadedCount',
+                : 'Processed $processedCount of $totalItemsToProcess | Downloaded $downloadedCount',
+          );
+        }));
+      }
+
+      // Phase 2: Auto-adopt & restore orphaned .enc blobs on Google Drive
+      for (int i = 0; i < orphanedDriveFiles.length; i += batchSize) {
+        final end = (i + batchSize < orphanedDriveFiles.length) ? i + batchSize : orphanedDriveFiles.length;
+        final batch = orphanedDriveFiles.sublist(i, end);
+
+        await Future.wait(batch.map((orphanedFile) async {
+          if (orphanedFile.id != null && orphanedFile.name != null) {
+            try {
+              final newEncrypted = await _repository.createEmptyEncryptedFile();
+              await driveService.downloadEncryptedFile(
+                fileId: orphanedFile.id!,
+                destinationFile: newEncrypted,
+              );
+
+              final size = await newEncrypted.length();
+              final ext = p.extension(orphanedFile.name!).toLowerCase();
+              final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
+
+              await _repository.saveEncryptedMetadata(
+                originalName: orphanedFile.name!,
+                encryptedFileName: p.basename(newEncrypted.path),
+                size: size,
+                isVideo: isVideo,
+              );
+              downloadedCount++;
+            } catch (_) {}
+          }
+          processedCount++;
+          onProgress?.call(
+            processedCount,
+            totalItemsToProcess == 0 ? 1 : totalItemsToProcess,
+            'Adopting orphaned blobs... Processed $processedCount of $totalItemsToProcess | Downloaded $downloadedCount',
           );
         }));
       }
