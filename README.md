@@ -1,47 +1,30 @@
-# VeilVault 🛡️
+# VeilVault
 
-VeilVault is a personal Android application built with Flutter and Dart, focused on providing secure, zero-knowledge encrypted photo and video storage. It encrypts files locally before uploading them to your private Google Drive account.
+An Android-focused Flutter vault with encrypted file storage, folders, a recycle bin, password and biometric unlock, and optional Google Drive backups.
 
-## Core Features
-- **Local Encryption:** Uses XChaCha20-Poly1305 and Argon2id (via Libsodium) to encrypt files completely offline.
-- **Zero-Knowledge Cloud Backup:** Uploads ONLY encrypted blobs to Google Drive. The app does not upload keys, passwords, or plaintext files.
-- **No Third-Parties:** Works without Firebase, custom backends, analytics, or ad SDKs.
-- **Biometric Convenience:** Securely wraps your derived keys using the Android Keystore to allow biometric unlocks without compromising the master key.
+## Development
 
-## Architecture
-- **Framework:** Flutter SDK
-- **Language:** Dart
-- **State Management:** Riverpod (`flutter_riverpod`)
-- **Navigation:** GoRouter (`go_router`)
-- **Cryptography:** Libsodium (`sodium_libs`)
-- **Local Database:** SQLite (`sqflite`)
-- **Secure Storage:** Android Keystore (`flutter_secure_storage`)
-- **Cloud Storage:** Google Drive API (`googleapis`, `google_sign_in`)
+1. Install Flutter with Dart 3.14 or later, Android Studio and the Android NDK. Sodium 4 builds native assets. On Windows include Git for Windows' bin folder and the NDK prebuilt windows-x86_64/bin folder on PATH for bash and make. The host test runner additionally needs Visual Studio C++ Build Tools. Then run `flutter pub get`. On Windows Flutter may require Developer Mode for plugin symlinks.
+2. Configure the Android Google OAuth client for the application ID `com.example.veilvault` and the signing certificate SHA-1.
+3. Run `flutter run`. New installations should use the original password when recovering a backup.
+4. Run `flutter analyze` and `flutter test`.
 
-## Folder Structure (Proposed)
-```
-veilvault/
-├── android/                   # Native Android configuration
-├── lib/
-│   ├── main.dart              # Application entry point
-│   ├── app.dart               # Theme and routing setup
-│   ├── features/              # Feature-based modular structure
-│   │   ├── auth/              # Master password, biometrics, keystore
-│   │   ├── cryptography/      # Libsodium, streaming encryption, Argon2id
-│   │   ├── vault/             # Local SQLite metadata, file viewing, selection
-│   │   ├── cloud_sync/        # Google Drive API, OAuth, upload/download queue
-│   │   └── settings/          # User preferences
-│   ├── core/                  # Core utilities
-│   │   ├── theme/             # Dark theme, typography
-│   │   ├── errors/            # Custom exception classes
-│   │   └── widgets/           # Shared UI components
-│   └── models/                # Shared data models
-```
+The device test uses an isolated package and synthetic files with an in-memory Drive adapter. In PowerShell set `$env:VEILVAULT_INTEGRATION_TEST='1'`, then run `flutter test integration_test/regression_test.dart -d DEVICE_ID`. Unset the variable before regular builds.
 
-## Setup & Building
-1. **Prerequisites:** Flutter SDK (latest stable), Android Studio, Google Cloud Console account (for OAuth Client ID).
-2. **Install Dependencies:** `flutter pub get`
-3. **Configure Google OAuth:**
-   - Create an OAuth 2.0 Client ID for Android in Google Cloud Console.
-   - Enter your SHA-1 certificate fingerprint and application package name (`com.example.veilvault`).
-4. **Run:** `flutter run`
+## Backup and recovery
+
+Open Cloud Backups, connect Google Drive and select Sync Vault. The app checks transferred files and records a versioned encrypted index after the files finish uploading. Daily backup is optional, scoped to the selected account, and runs while unlocked in the foreground. It may use mobile data. Restore Vault lets you choose a snapshot. It merges records with local data. The same password is required on a new installation.
+
+For an offline copy, use Export .vvpk and choose a destination. The archive contains an encrypted index and encrypted files. Restore archive accepts an older backup password and re-encrypts recovered files for the current vault. An interrupted export can leave a partial archive. Keep at least one verified copy elsewhere.
+
+To change passwords, open Settings and choose Change master password. Have enough free storage for an additional encrypted copy and the largest decrypted file. Keep the old password for historical archives and Drive backups. Sign in again, verify the new vault, re-enable biometrics if desired, and make a fresh backup.
+
+Queue backup prepares an encrypted snapshot while unlocked. Android WorkManager can finish uploading it after locking. Keep the application installed and the same account connected. Clear the queue before changing passwords or deleting files. Account sign-out cancels queued work. Manage backup history removes selected indexes only. Underlying media can be referenced by multiple snapshots.
+
+The library supports a persistent grid or list layout, favorite items, per-file details, and an on-demand duplicate scan. A scan does not delete files. It compares hashes of decrypted files with matching lengths, and it needs temporary storage.
+
+Read [SECURITY.md](SECURITY.md) for metadata, legacy backup and temporary-file limitations.
+
+## Release signing
+
+Set VEILVAULT_KEYSTORE to the signing keystore path and provide VEILVAULT_STORE_PASSWORD, VEILVAULT_KEY_ALIAS and VEILVAULT_KEY_PASSWORD through the build environment. Keep the same signing identity for updates. Release builds no longer fall back to a debug certificate. Without production credentials a release artifact is unsigned. Verify the certificate, test an upgrade and complete the checks in [PLAN.md](PLAN.md) before distribution.

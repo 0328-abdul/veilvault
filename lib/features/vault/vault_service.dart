@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:uuid/uuid.dart';
+import '../cloud_sync/backup_controller.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:path/path.dart' as p;
@@ -8,6 +10,8 @@ import '../../models/vault_folder.dart';
 import '../cloud_sync/drive_service.dart';
 import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
+import 'password_rotation.dart';
+import 'gallery_controller.dart';
 
 import '../settings/security_settings_service.dart';
 
@@ -19,17 +23,30 @@ class VaultService {
 
   VaultService(this._encryptor, this._repository, {this.securitySettingsService});
 
+  Future<Directory> createImportDirectory() async =>
+      Directory(await _repository.tempDecryptedDirectoryPath).createTemp('import-');
+
   Future<VaultFile> encryptAndStoreFile({
     required File inputFile,
     required String password,
     bool deleteOriginal = false,
+    void Function()? onOriginalRetained,
     String? contentUri,
     int? folderId,
   }) async {
+    if (rotation.busy) throw StateError('Password change in progress');
     final encryptedFile = await _repository.createEmptyEncryptedFile();
 
+    bool committed = false;
     try {
       final inputSize = await inputFile.length();
+      if (inputSize <= 0) throw const FormatException('Empty input');
+      if (Platform.isAndroid) {
+        final free = await _securityChannel.invokeMethod<int>('freeSpace');
+        if (free != null && free < inputSize + inputSize ~/ 100 + 1048576) {
+          throw const FileSystemException('Insufficient free space');
+        }
+      }
       final originalName = p.basename(inputFile.path);
 
       await _encryptor.encryptFile(
@@ -42,6 +59,9 @@ class VaultService {
       final ext = p.extension(originalName).toLowerCase();
       final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
 
+      if (deleteOriginal) {
+        await _encryptor.decryptFile(encryptedFile: encryptedFile, password: password);
+      }
       final vaultFile = await _repository.saveEncryptedMetadata(
         originalName: originalName,
         encryptedFileName: p.basename(encryptedFile.path),
@@ -50,25 +70,24 @@ class VaultService {
         folderId: folderId,
       );
 
+      committed = true;
       if (deleteOriginal) {
-        try {
-          if (await inputFile.exists()) {
-            await inputFile.delete();
+        bool removed = false;
+        if (contentUri != null && contentUri.startsWith('content://')) {
+          try {
+            removed = await _securityChannel.invokeMethod<bool>('deleteFromGallery', {
+              'contentUri': contentUri, 'fileSize': inputSize,
+            }) ?? false;
+          } catch (_) {
+            removed = false;
           }
-        } catch (_) {}
-
-        try {
-          await _securityChannel.invokeMethod('deleteFromGallery', {
-            'contentUri': contentUri,
-            'fileName': originalName,
-            'fileSize': inputSize,
-          });
-        } catch (_) {}
+        }
+        if (!removed) onOriginalRetained?.call();
       }
 
       return vaultFile;
     } catch (e) {
-      if (await encryptedFile.exists()) {
+      if (!committed && await encryptedFile.exists()) {
         await encryptedFile.delete();
       }
       rethrow;
@@ -103,13 +122,13 @@ class VaultService {
 
   Future<void> deleteFolderPermanently(VaultFolder folder, {DriveService? driveService}) async {
     if (folder.id != null && driveService != null && driveService.isSignedIn) {
-      try {
-        final trashFiles = await _repository.getTrashFiles();
-        final folderFiles = trashFiles.where((f) => f.folderId == folder.id).toList();
-        for (var f in folderFiles) {
-          await _tryDeleteCloudBackup(f, driveService);
+      final folderFiles = await _repository.database.getAllFilesByFolderRecursive(folder.id!);
+      final names = folderFiles.map((file) => file.encryptedFileName).toSet();
+      for (final item in await driveService.listEncryptedBackups()) {
+        if (names.contains(item.name) && item.id != null) {
+          await driveService.deleteBackup(item.id!);
         }
-      } catch (_) {}
+      }
     }
     await _repository.deleteFolderPermanently(folder);
   }
@@ -136,6 +155,12 @@ class VaultService {
     required VaultFile vaultFile,
     required String password,
   }) async {
+    if (Platform.isAndroid) {
+      final free = await _securityChannel.invokeMethod<int>('freeSpace');
+      if (free != null && free < vaultFile.size * 2) {
+        throw const FileSystemException('Insufficient free space');
+      }
+    }
     final tempFile = await decryptForViewing(vaultFile: vaultFile, password: password);
     try {
       if (vaultFile.category == VaultFileCategory.video) {
@@ -148,7 +173,7 @@ class VaultService {
           await downloadsDir.create(recursive: true);
         }
 
-        String exportName = vaultFile.originalName;
+        String exportName = p.basename(vaultFile.originalName);
         File dest = File(p.join(downloadsDir.path, exportName));
 
         // Duplicate filename safeguard: Append (1), (2) index if file already exists in Downloads
@@ -170,126 +195,12 @@ class VaultService {
     }
   }
 
-  Future<void> restoreFullVaultFromCloud({
-    required DriveService driveService,
-    void Function(int processed, int total, String statusText)? onProgress,
-  }) async {
-    final tempDirPath = await _repository.tempDecryptedDirectoryPath;
-    final tempDbFile = File(p.join(tempDirPath, 'temp_vault.db'));
-
-    try {
-      onProgress?.call(0, 1, 'Downloading vault database metadata...');
-
-      try {
-        await driveService.restoreDatabaseBackup(tempDbFile);
-        await _repository.replaceDatabaseWithFile(tempDbFile);
-      } catch (_) {}
-
-      onProgress?.call(0, 1, 'Listing files from Google Drive...');
-      final restoredFiles = await _repository.getAllActiveFiles();
-      final cloudFiles = await driveService.listEncryptedBackups();
-
-      final Set<String> knownEncryptedNames = restoredFiles.map((f) => f.encryptedFileName).toSet();
-      int processedCount = 0;
-      int downloadedCount = 0;
-
-      // Identify orphaned .enc blobs on Google Drive (blobs not listed in vault.db)
-      final orphanedDriveFiles = cloudFiles.where((f) {
-        final name = (f.name ?? '').trim();
-        return name != 'vault.db' && !knownEncryptedNames.contains(name);
-      }).toList();
-
-      final totalItemsToProcess = restoredFiles.length + orphanedDriveFiles.length;
-      const int batchSize = 4;
-
-      // Phase 1: Download files defined in vault.db
-      for (int i = 0; i < restoredFiles.length; i += batchSize) {
-        final end = (i + batchSize < restoredFiles.length) ? i + batchSize : restoredFiles.length;
-        final batch = restoredFiles.sublist(i, end);
-
-        await Future.wait(batch.map((vaultFile) async {
-          bool wasDownloaded = false;
-          try {
-            final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
-            if (localEncrypted == null || !await localEncrypted.exists()) {
-              final matchingDriveFiles = cloudFiles.where((f) => f.name == vaultFile.encryptedFileName).toList();
-              
-              if (matchingDriveFiles.isNotEmpty) {
-                matchingDriveFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
-                final driveFile = matchingDriveFiles.first;
-
-                if (driveFile.id != null) {
-                  final vaultPath = await _repository.vaultDirectoryPath;
-                  final destFile = File(p.join(vaultPath, vaultFile.encryptedFileName));
-                  
-                  await driveService.downloadEncryptedFile(
-                    fileId: driveFile.id!,
-                    destinationFile: destFile,
-                  );
-                  wasDownloaded = true;
-                }
-              }
-            }
-          } catch (_) {}
-          
-          processedCount++;
-          if (wasDownloaded) downloadedCount++;
-          
-          onProgress?.call(
-            processedCount,
-            totalItemsToProcess == 0 ? 1 : totalItemsToProcess,
-            totalItemsToProcess == 0
-                ? 'Database restored! No missing files to download.'
-                : 'Processed $processedCount of $totalItemsToProcess | Downloaded $downloadedCount',
-          );
-        }));
-      }
-
-      // Phase 2: Auto-adopt & restore orphaned .enc blobs on Google Drive
-      for (int i = 0; i < orphanedDriveFiles.length; i += batchSize) {
-        final end = (i + batchSize < orphanedDriveFiles.length) ? i + batchSize : orphanedDriveFiles.length;
-        final batch = orphanedDriveFiles.sublist(i, end);
-
-        await Future.wait(batch.map((orphanedFile) async {
-          if (orphanedFile.id != null && orphanedFile.name != null) {
-            try {
-              final newEncrypted = await _repository.createEmptyEncryptedFile();
-              await driveService.downloadEncryptedFile(
-                fileId: orphanedFile.id!,
-                destinationFile: newEncrypted,
-              );
-
-              final size = await newEncrypted.length();
-              final ext = p.extension(orphanedFile.name!).toLowerCase();
-              final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
-
-              await _repository.saveEncryptedMetadata(
-                originalName: orphanedFile.name!,
-                encryptedFileName: p.basename(newEncrypted.path),
-                size: size,
-                isVideo: isVideo,
-              );
-              downloadedCount++;
-            } catch (_) {}
-          }
-          processedCount++;
-          onProgress?.call(
-            processedCount,
-            totalItemsToProcess == 0 ? 1 : totalItemsToProcess,
-            'Adopting orphaned blobs... Processed $processedCount of $totalItemsToProcess | Downloaded $downloadedCount',
-          );
-        }));
-      }
-    } finally {
-      if (await tempDbFile.exists()) {
-        try {
-          await tempDbFile.delete();
-        } catch (_) {}
-      }
-    }
-  }
+  late final gallery = GalleryController(_repository, _encryptor);
+  late final rotation = PasswordRotation(_repository, _encryptor);
+  late final backups = BackupController(_repository, _encryptor);
 
   Future<VaultFile> restoreEncryptedBackup({
+    required String password,
     required String driveFileId,
     required String fileName,
     required DriveService driveService,
@@ -302,6 +213,7 @@ class VaultService {
         destinationFile: encryptedFile,
       );
 
+      await _encryptor.decryptFile(encryptedFile: encryptedFile, password: password);
       final size = await encryptedFile.length();
       final ext = p.extension(fileName).toLowerCase();
       final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
@@ -335,7 +247,7 @@ class VaultService {
     }
 
     final tempDirPath = await _repository.tempDecryptedDirectoryPath;
-    final tempFile = File(p.join(tempDirPath, 'temp_${vaultFile.originalName}'));
+    final tempFile = File(p.join(tempDirPath, '${const Uuid().v4()}${p.extension(p.basename(vaultFile.originalName))}'));
 
     await _encryptor.decryptFile(
       encryptedFile: localEncryptedFile,
@@ -371,7 +283,7 @@ class VaultService {
   Future<void> restoreFromTrash(VaultFile vaultFile, {DriveService? driveService}) async {
     final localEncrypted = await _repository.getLocalEncryptedFile(vaultFile);
     if ((localEncrypted == null || !await localEncrypted.exists()) && driveService != null && driveService.isSignedIn) {
-      try {
+      {
         final cloudFiles = await driveService.listEncryptedBackups();
         final driveFile = cloudFiles.firstWhere(
           (f) => f.name == vaultFile.encryptedFileName,
@@ -386,14 +298,18 @@ class VaultService {
             destinationFile: destFile,
           );
         }
-      } catch (_) {}
+      }
+    }
+    final restored = await _repository.getLocalEncryptedFile(vaultFile);
+    if (restored == null || await restored.length() != vaultFile.size) {
+      throw StateError('Missing or incomplete file. Item remains in trash.');
     }
     await _repository.restoreFromTrash(vaultFile);
   }
 
   Future<void> _tryDeleteCloudBackup(VaultFile vaultFile, DriveService? driveService) async {
     if (driveService != null && driveService.isSignedIn) {
-      try {
+      {
         final cloudFiles = await driveService.listEncryptedBackups();
         final driveFile = cloudFiles.firstWhere(
           (f) => f.name == vaultFile.encryptedFileName,
@@ -402,7 +318,7 @@ class VaultService {
         if (driveFile.id != null) {
           await driveService.deleteBackup(driveFile.id!);
         }
-      } catch (_) {}
+      }
     }
   }
 

@@ -72,10 +72,27 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     });
   }
 
+  Future<bool> _perform(Future<void> Function() operation) async {
+    try {
+      await operation();
+      return true;
+    } catch (error) {
+      if (mounted) {
+        await _loadTrash();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Operation incomplete. $error')),
+          );
+        }
+      }
+      return false;
+    }
+  }
+
   Future<void> _batchRestore() async {
     for (var file in _trashFiles) {
       if (file.id != null && _selectedIds.contains(file.id)) {
-        await widget.vaultService.restoreFromTrash(file, driveService: widget.driveService);
+        if (!await _perform(() => widget.vaultService.restoreFromTrash(file, driveService: widget.driveService))) return;
       }
     }
     await _loadTrash();
@@ -92,7 +109,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Delete Permanently?'),
-        content: Text('Are you sure you want to permanently delete ${_selectedIds.length} file(s)? This action cannot be undone.'),
+        content: Text('Are you sure you want to permanently delete ${_selectedIds.length} file(s)? Connected Drive copies will also be deleted.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -110,7 +127,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     if (confirmed == true) {
       for (var file in _trashFiles) {
         if (file.id != null && _selectedIds.contains(file.id)) {
-          await widget.vaultService.deletePermanently(file, driveService: widget.driveService);
+          if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: widget.driveService))) return;
         }
       }
       await _loadTrash();
@@ -123,7 +140,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Empty Recycle Bin?'),
-        content: const Text('Are you sure you want to permanently delete ALL items in the Recycle Bin? This action cannot be undone.'),
+        content: const Text('Are you sure you want to permanently delete ALL local items in the Recycle Bin? Drive backups are kept. This action cannot be undone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -234,7 +251,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
         title: Text('Permanently Delete "${folder.name}"?'),
-        content: const Text('This will permanently delete this folder and ALL encrypted files inside it. Cannot be undone.'),
+        content: const Text('This deletes the folder and all nested files, including matching backups on the connected Drive account. Older snapshots may become incomplete.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -250,13 +267,13 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     );
 
     if (confirmed == true) {
-      await widget.vaultService.deleteFolderPermanently(folder, driveService: widget.driveService);
+      if (!await _perform(() => widget.vaultService.deleteFolderPermanently(folder, driveService: widget.driveService))) return;
       await _loadTrash();
     }
   }
 
   Future<void> _restoreFile(VaultFile file) async {
-    await widget.vaultService.restoreFromTrash(file, driveService: widget.driveService);
+    if (!await _perform(() => widget.vaultService.restoreFromTrash(file, driveService: widget.driveService))) return;
     await _loadTrash();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -271,7 +288,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E1E),
         title: const Text('Delete Permanently?'),
-        content: Text('Are you sure you want to permanently delete "${file.originalName}"? This action cannot be undone.'),
+        content: Text('Are you sure you want to permanently delete "${file.originalName}"? Connected Drive copies will also be deleted.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -287,7 +304,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     );
 
     if (confirmed == true) {
-      await widget.vaultService.deletePermanently(file, driveService: widget.driveService);
+      if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: widget.driveService))) return;
       await _loadTrash();
     }
   }

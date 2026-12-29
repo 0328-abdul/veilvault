@@ -53,6 +53,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     final screens = [
       VaultGalleryScreen(
         key: _vaultKey,
+        onLock: widget.onLockVault,
         vaultService: widget.vaultService,
         masterPassword: widget.masterPassword,
         pendingSharedMedia: widget.pendingSharedMedia,
@@ -61,6 +62,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ),
       CloudSyncScreen(
         key: _cloudKey,
+        password: widget.masterPassword,
         driveService: widget.driveService,
         vaultService: widget.vaultService,
       ),

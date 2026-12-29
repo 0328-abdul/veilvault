@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:sodium_libs/sodium_libs_sumo.dart';
+import 'package:sodium/sodium_sumo.dart';
 
 class FileEncryptor {
   final SodiumSumo sodium;
@@ -12,8 +12,33 @@ class FileEncryptor {
   static const int saltBytes = 16;
   static const int chunkSize = 1024 * 1024; // 1MB chunks
 
-  /// Encrypts a file using libsodium secretstream (XChaCha20-Poly1305).
+  // Serialize memory-intensive jobs so a fast swipe cannot start several
+  // Argon2 allocations simultaneously. Keep the actual work off the UI isolate.
+  Future<void> _tail = Future.value();
+
+  Future<void> _schedule(Future<void> Function(SodiumSumo, List<SecureKey>, List<KeyPair>) work) {
+    final worker = sodium;
+    final job = _tail.then((_) => worker.runIsolated<void>(
+        (keys, pairs) => work(worker, keys, pairs)));
+    _tail = job.catchError((Object _) {});
+    return job;
+  }
+
   Future<void> encryptFile({
+    required File inputFile,
+    required File outputFile,
+    required String password,
+  }) => _schedule((worker, keys, pairs) => FileEncryptor(worker)._encrypt(
+      inputFile: inputFile, outputFile: outputFile, password: password));
+
+  Future<void> decryptFile({
+    required File encryptedFile,
+    File? outputFile,
+    required String password,
+  }) => _schedule((worker, keys, pairs) => FileEncryptor(worker)._decrypt(
+      encryptedFile: encryptedFile, outputFile: outputFile, password: password));
+
+  Future<void> _encrypt({
     required File inputFile,
     required File outputFile,
     required String password,
@@ -47,15 +72,13 @@ class FileEncryptor {
       await outSink.addStream(cipherStream);
       await outSink.flush();
     } finally {
-      await outSink.close();
-      key.dispose();
+      try { await outSink.close(); } finally { key.dispose(); }
     }
   }
 
-  /// Decrypts a file to a secure temporary location.
-  Future<void> decryptFile({
+  Future<void> _decrypt({
     required File encryptedFile,
-    required File outputFile,
+    File? outputFile,
     required String password,
   }) async {
     final randAccess = await encryptedFile.open(mode: FileMode.read);
@@ -85,9 +108,7 @@ class FileEncryptor {
       alg: CryptoPwhashAlgorithm.argon2id13,
     );
 
-    final outSink = outputFile.openWrite();
     try {
-      // 4. Decrypt stream (starts after version + salt = 17 bytes)
       final cipherStream = encryptedFile.openRead(1 + saltBytes);
       final plainStream = sodium.crypto.secretStream.pullChunked(
         cipherStream: cipherStream,
@@ -95,10 +116,17 @@ class FileEncryptor {
         chunkSize: chunkSize,
       );
 
-      await outSink.addStream(plainStream);
-      await outSink.flush();
+      if (outputFile == null) {
+        await plainStream.drain<void>();
+      } else {
+        try {
+          await plainStream.pipe(outputFile.openWrite());
+        } catch (_) {
+          if (await outputFile.exists()) await outputFile.delete();
+          rethrow;
+        }
+      }
     } finally {
-      await outSink.close();
       key.dispose();
     }
   }

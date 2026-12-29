@@ -15,7 +15,9 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
+    private val biometric by lazy { BiometricVault(this) }
     private val CHANNEL = "com.example.veilvault/security"
+    private var exportRequest: Pair<File, MethodChannel.Result>? = null
     private val DELETE_REQUEST_CODE = 999
     private val FOLDER_PICK_CODE = 888
     private var deleteResult: MethodChannel.Result? = null
@@ -26,6 +28,56 @@ class MainActivity : FlutterFragmentActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
+                "wrap" -> biometric.prompt(call.argument<String>("password"), null, result)
+                "unwrap" -> biometric.prompt(null, call.argument<String>("wrapped"), result)
+                "forget" -> { biometric.clear(); result.success(true) }
+                "backupConditions" -> {
+                    val manager = getSystemService(android.net.ConnectivityManager::class.java)
+                    val network = manager.getNetworkCapabilities(manager.activeNetwork)
+                    val wifi = network?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val charging = getSystemService(android.os.BatteryManager::class.java).isCharging
+                    result.success(mapOf("wifi" to wifi, "charging" to charging))
+                }
+                "queueStatus" -> result.success(BackupWorker.status(this))
+                "cancelQueue" -> {
+                    BackupWorker.cancel(this)
+                    result.success(null)
+                }
+                "queueBackup" -> {
+                    val owner = call.argument<String>("account").orEmpty()
+                    val data = call.argument<String>("entries").orEmpty()
+                    val source = call.argument<String>("path").orEmpty()
+                    val wifi = call.argument<Boolean>("wifi") == true
+                    val charging = call.argument<Boolean>("charging") == true
+                    Thread {
+                        try {
+                            BackupWorker.enqueue(this, owner, data, source, wifi, charging)
+                            runOnUiThread { result.success(null) }
+                        } catch (_: Exception) {
+                            runOnUiThread { result.error("QUEUE", "Could not enqueue backup. Cancel any existing queue first.", null) }
+                        }
+                    }.start()
+                }
+                "saveBackup" -> {
+                    val source = File(call.argument<String>("path") ?: "").canonicalFile
+                    if (exportRequest != null || !source.path.startsWith(cacheDir.canonicalPath + "/vault_temp/") ||
+                        !source.isFile || source.name != "vault.vvpk") {
+                        result.error("SAVE", "Backup unavailable", null)
+                    } else {
+                        exportRequest = source to result
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "application/octet-stream"
+                                putExtra(Intent.EXTRA_TITLE, "VeilVault-${System.currentTimeMillis()}.vvpk")
+                            }, 847)
+                        } catch (_: Exception) {
+                            exportRequest = null
+                            result.error("SAVE", "Document picker unavailable", null)
+                        }
+                    }
+                }
+                "freeSpace" -> result.success(filesDir.usableSpace)
                 "enableFlagSecure" -> {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     result.success(true)
@@ -43,13 +95,19 @@ class MainActivity : FlutterFragmentActivity() {
                 "listFilesInFolder" -> {
                     val folderPath = call.argument<String>("folderPath")
                     if (!folderPath.isNullOrEmpty()) {
+                        Thread {
+                        try {
                         val realPath = resolveToRealPath(folderPath)
                         var folderName = File(realPath).name
                         if (folderName.isEmpty() || folderName == "/") {
                             folderName = "Imported Folder"
                         }
                         val files = listFilesInFolder(folderPath)
-                        result.success(mapOf("folderName" to folderName, "files" to files))
+                        runOnUiThread { result.success(mapOf("folderName" to folderName, "files" to files)) }
+                        } catch (_: Exception) {
+                            runOnUiThread { result.error("SCAN", "Folder scan failed", null) }
+                        }
+                        }.start()
                     } else {
                         result.success(emptyMap<String, Any>())
                     }
@@ -58,31 +116,26 @@ class MainActivity : FlutterFragmentActivity() {
                     val uriStr = call.argument<String>("uri")
                     val destPath = call.argument<String>("destPath")
                     if (uriStr != null && destPath != null) {
-                        val success = copyUriToDest(uriStr, destPath)
-                        result.success(success)
+                        Thread {
+                            val success = copyUriToDest(uriStr, destPath)
+                            runOnUiThread { result.success(success) }
+                        }.start()
                     } else {
                         result.success(false)
                     }
                 }
-                "deleteOriginalFile" -> {
-                    val pathOrUri = call.argument<String>("pathOrUri")
-                    val fileName = call.argument<String>("fileName")
-                    val fileSize = call.argument<Number>("fileSize")?.toLong()
 
-                    if (!pathOrUri.isNullOrEmpty()) {
-                        val success = deleteFileOrUri(pathOrUri, fileName, fileSize)
-                        result.success(success)
-                    } else {
-                        result.success(false)
-                    }
-                }
                 "deleteFromGallery" -> {
                     val contentUriStr = call.argument<String>("contentUri")
-                    val fileName = call.argument<String>("fileName")
+
                     val fileSize = call.argument<Number>("fileSize")?.toLong()
 
+                    if (deleteResult != null) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
                     deleteResult = result
-                    val handled = requestGalleryDeletion(contentUriStr, fileName, fileSize)
+                    val handled = requestGalleryDeletion(contentUriStr, fileSize)
                     if (!handled) {
                         deleteResult = null
                         result.success(false)
@@ -95,33 +148,6 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun deleteFileOrUri(pathOrUri: String, fileName: String?, fileSize: Long?): Boolean {
-        try {
-            if (pathOrUri.startsWith("content://")) {
-                val uri = Uri.parse(pathOrUri)
-                val docFile = DocumentFile.fromSingleUri(this, uri)
-                if (docFile != null && docFile.exists()) {
-                    val deleted = docFile.delete()
-                    if (deleted) return true
-                }
-                if (DocumentsContract.isDocumentUri(this, uri)) {
-                    val deleted = DocumentsContract.deleteDocument(contentResolver, uri)
-                    if (deleted) return true
-                }
-            }
-
-            val file = File(pathOrUri)
-            if (file.exists() && file.isFile) {
-                val deleted = file.delete()
-                if (deleted) return true
-            }
-
-            return requestGalleryDeletion(pathOrUri, fileName, fileSize)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return false
-    }
 
     private fun copyUriToDest(uriStr: String, destPath: String): Boolean {
         try {
@@ -331,62 +357,29 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun requestGalleryDeletion(contentUriStr: String?, fileName: String?, fileSize: Long?): Boolean {
+    private fun requestGalleryDeletion(contentUriStr: String?, fileSize: Long?): Boolean {
         try {
-            var targetUri: Uri? = null
-
-            if (!contentUriStr.isNullOrEmpty()) {
-                val parsed = Uri.parse(contentUriStr)
-                if (parsed.scheme == "content") {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && DocumentsContract.isDocumentUri(this, parsed)) {
-                        val docId = DocumentsContract.getDocumentId(parsed)
-                        if (docId.startsWith("image:")) {
-                            val id = docId.split(":")[1]
-                            targetUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toLong())
-                        } else if (docId.startsWith("video:")) {
-                            val id = docId.split(":")[1]
-                            targetUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id.toLong())
-                        } else {
-                            targetUri = MediaStore.getMediaUri(this, parsed) ?: parsed
-                        }
-                    } else {
-                        targetUri = parsed
-                    }
-                }
+            val original = Uri.parse(contentUriStr ?: return false)
+            if (original.scheme != "content" || fileSize == null || fileSize <= 0) return false
+            val targetUri = when {
+                original.authority == MediaStore.AUTHORITY -> original
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    DocumentsContract.isDocumentUri(this, original) ->
+                    MediaStore.getMediaUri(this, original) ?: return false
+                else -> return false
             }
-
-            if (targetUri == null && fileName != null) {
-                val projection = arrayOf(MediaStore.MediaColumns._ID)
-                val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
-                val selectionArgs = arrayOf(fileName)
-
-                val imageUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                contentResolver.query(imageUri, projection, selection, selectionArgs, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                        targetUri = ContentUris.withAppendedId(imageUri, id)
-                    }
-                }
-
-                if (targetUri == null) {
-                    val videoUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    contentResolver.query(videoUri, projection, selection, selectionArgs, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                            targetUri = ContentUris.withAppendedId(videoUri, id)
-                        }
-                    }
-                }
-            }
-
-            if (targetUri != null) {
+            if (targetUri.authority != MediaStore.AUTHORITY || ContentUris.parseId(targetUri) < 0) return false
+            contentResolver.query(targetUri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
+                if (it.count != 1 || !it.moveToFirst() || it.getLong(0) != fileSize) return false
+            } ?: return false
+            if (targetUri.authority == MediaStore.AUTHORITY) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val pendingIntent = MediaStore.createDeleteRequest(contentResolver, listOf(targetUri!!))
+                    val pendingIntent = MediaStore.createDeleteRequest(contentResolver, listOf(targetUri))
                     startIntentSenderForResult(pendingIntent.intentSender, DELETE_REQUEST_CODE, null, 0, 0, 0)
                     return true
                 } else {
-                    val rows = contentResolver.delete(targetUri!!, null, null)
-                    deleteResult?.success(rows > 0)
+                    val rows = contentResolver.delete(targetUri, null, null)
+                    deleteResult?.success(rows == 1)
                     deleteResult = null
                     return true
                 }
@@ -399,6 +392,28 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 847) {
+            val pending = exportRequest ?: return
+            exportRequest = null
+            val uri = data?.data
+            if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content") {
+                pending.second.success(false)
+                return
+            }
+            Thread {
+                try {
+                    requireNotNull(contentResolver.openOutputStream(uri, "w")).use { out ->
+                        pending.first.inputStream().use { input ->
+                            check(input.copyTo(out) == pending.first.length())
+                        }
+                    }
+                    runOnUiThread { pending.second.success(true) }
+                } catch (_: Exception) {
+                    runOnUiThread { pending.second.error("SAVE", "Export failed. Discard partial file.", null) }
+                }
+            }.start()
+            return
+        }
         if (requestCode == DELETE_REQUEST_CODE) {
             deleteResult?.success(resultCode == Activity.RESULT_OK)
             deleteResult = null
@@ -410,6 +425,8 @@ class MainActivity : FlutterFragmentActivity() {
                     contentResolver.takePersistableUriPermission(treeUri, flags)
                 } catch (_: Exception) {}
 
+                Thread {
+                try {
                 val fileList = mutableListOf<Map<String, Any>>()
                 val docDir = DocumentFile.fromTreeUri(this, treeUri)
                 var folderName = docDir?.name ?: ""
@@ -437,8 +454,17 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
 
-                folderPickResult?.success(mapOf("folderName" to folderName, "files" to fileList))
-                folderPickResult = null
+                runOnUiThread {
+                    folderPickResult?.success(mapOf("folderName" to folderName, "files" to fileList))
+                    folderPickResult = null
+                }
+                } catch (_: Exception) {
+                    runOnUiThread {
+                        folderPickResult?.error("SCAN", "Folder scan failed", null)
+                        folderPickResult = null
+                    }
+                }
+                }.start()
             } else {
                 folderPickResult?.success(emptyMap<String, Any>())
                 folderPickResult = null

@@ -1,5 +1,5 @@
 import 'dart:typed_data';
-import 'package:sodium_libs/sodium_libs_sumo.dart';
+import 'package:sodium/sodium_sumo.dart';
 
 class CryptographyService {
   final SodiumSumo sodium;
@@ -17,7 +17,7 @@ class CryptographyService {
     );
   }
 
-  /// Note: `sodium_libs` provides `pwhash` which defaults to Argon2id if available.
+  /// Note: `sodium` provides `pwhash` which defaults to Argon2id if available.
   SecureKey deriveMasterKeyArgon2id(String password, Uint8List salt) {
     return sodium.crypto.pwhash(
       outLen: 32,

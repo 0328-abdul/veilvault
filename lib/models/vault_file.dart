@@ -6,6 +6,7 @@ class VaultFile {
   final String encryptedFileName;
   final int size;
   final bool isVideo;
+  final bool favorite;
   final DateTime createdAt;
   final bool isSyncedToCloud;
   final bool isDeleted;
@@ -19,6 +20,7 @@ class VaultFile {
     required this.size,
     required this.isVideo,
     required this.createdAt,
+    this.favorite = false,
     this.isSyncedToCloud = false,
     this.isDeleted = false,
     this.deletedAt,
@@ -48,6 +50,7 @@ class VaultFile {
     String? originalName,
     String? encryptedFileName,
     int? size,
+    bool? favorite,
     bool? isVideo,
     DateTime? createdAt,
     bool? isSyncedToCloud,
@@ -60,6 +63,7 @@ class VaultFile {
       originalName: originalName ?? this.originalName,
       encryptedFileName: encryptedFileName ?? this.encryptedFileName,
       size: size ?? this.size,
+      favorite: favorite ?? this.favorite,
       isVideo: isVideo ?? this.isVideo,
       createdAt: createdAt ?? this.createdAt,
       isSyncedToCloud: isSyncedToCloud ?? this.isSyncedToCloud,
@@ -75,6 +79,7 @@ class VaultFile {
       'originalName': originalName,
       'encryptedFileName': encryptedFileName,
       'size': size,
+      'favorite': favorite ? 1 : 0,
       'isVideo': isVideo ? 1 : 0,
       'createdAt': createdAt.toIso8601String(),
       'isSyncedToCloud': isSyncedToCloud ? 1 : 0,
@@ -90,6 +95,7 @@ class VaultFile {
       originalName: map['originalName'] as String,
       encryptedFileName: map['encryptedFileName'] as String,
       size: map['size'] as int,
+      favorite: map['favorite'] == 1,
       isVideo: map['isVideo'] == 1,
       createdAt: DateTime.parse(map['createdAt'] as String),
       isSyncedToCloud: map['isSyncedToCloud'] == 1,

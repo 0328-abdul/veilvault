@@ -1,8 +1,11 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
 import 'dart:io';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:http/http.dart' as http;
-import 'package:path/path.dart' as p;
+
 
 class GoogleAuthClient extends http.BaseClient {
   final GoogleSignInAccount _account;
@@ -18,7 +21,12 @@ class GoogleAuthClient extends http.BaseClient {
   }
 }
 
-class DriveService {
+abstract interface class BackupSource {
+  Future<List<drive.File>> listEncryptedBackups();
+  Future<void> downloadEncryptedFile({required String fileId, required File destinationFile});
+}
+
+class DriveService implements BackupSource {
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: [
       drive.DriveApi.driveAppdataScope,
@@ -81,92 +89,27 @@ class DriveService {
     _driveApi = null;
   }
 
-  /// Uploads the SQLite DB file containing folder hierarchy and metadata.
-  Future<drive.File> uploadDatabaseBackup(File dbFile) async {
-    if (_driveApi == null) throw Exception('Google Drive is not connected');
+  static const indexName = 'vault.index.v2';
+  static bool isIndex(String? name) => name == indexName || name == 'vault.db';
 
-    return await _withRetry(() async {
-      final allFiles = await listEncryptedBackups();
-      final matchingFiles = allFiles.where((f) => f.name == 'vault.db').toList();
-
-      final media = drive.Media(
-        dbFile.openRead(),
-        await dbFile.length(),
-      );
-
-      if (matchingFiles.isNotEmpty) {
-        matchingFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
-        final fileId = matchingFiles.first.id!;
-        
-        final updated = await _driveApi!.files.update(
-          drive.File(),
-          fileId,
-          uploadMedia: media,
-        );
-
-        for (int i = 1; i < matchingFiles.length; i++) {
-          try {
-            await deleteBackup(matchingFiles[i].id!);
-          } catch (_) {}
-        }
-        return updated;
-      } else {
-        final driveFile = drive.File()
-          ..name = 'vault.db'
-          ..parents = ['appDataFolder'];
-        return await _driveApi!.files.create(
-          driveFile,
-          uploadMedia: media,
-        );
+  Future<drive.File> uploadEncryptedFile(File file, {String? name, String? replaceId}) async {
+    final api = _driveApi;
+    if (api == null) throw StateError('Drive disconnected');
+    return _withRetry(() async {
+      final media = drive.Media(file.openRead(), await file.length());
+      const fields = 'id,name,size,sha256Checksum,modifiedTime';
+      if (replaceId != null) {
+        return api.files.update(drive.File(), replaceId, uploadMedia: media, $fields: fields);
       }
-    });
-  }
-
-  /// Uploads an ENCRYPTED file blob to the private Google Drive appDataFolder with 3-retry resilience.
-  Future<drive.File> uploadEncryptedFile(File encryptedFile) async {
-    if (_driveApi == null) throw Exception('Google Drive is not connected');
-
-    return await _withRetry(() async {
-      final fileName = p.basename(encryptedFile.path);
-      
-      final allFiles = await listEncryptedBackups();
-      final matchingFiles = allFiles.where((f) => f.name == fileName).toList();
-
-      final media = drive.Media(
-        encryptedFile.openRead(),
-        await encryptedFile.length(),
-      );
-
-      if (matchingFiles.isNotEmpty) {
-        matchingFiles.sort((a, b) => (b.createdTime ?? DateTime.now()).compareTo(a.createdTime ?? DateTime.now()));
-        final fileId = matchingFiles.first.id!;
-
-        final updated = await _driveApi!.files.update(
-          drive.File(),
-          fileId,
-          uploadMedia: media,
-        );
-
-        for (int i = 1; i < matchingFiles.length; i++) {
-          try {
-            await deleteBackup(matchingFiles[i].id!);
-          } catch (_) {}
-        }
-        return updated;
-      } else {
-        final driveFile = drive.File()
-          ..name = fileName
-          ..parents = ['appDataFolder'];
-
-        return await _driveApi!.files.create(
-          driveFile,
-          uploadMedia: media,
-        );
-      }
+      final item = drive.File()
+        ..name = name ?? file.uri.pathSegments.last
+        ..parents = ['appDataFolder'];
+      return api.files.create(item, uploadMedia: media, $fields: fields);
     });
   }
 
   /// Lists all encrypted backups present in the Google Drive appDataFolder with full pagination support.
+  @override
   Future<List<drive.File>> listEncryptedBackups() async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
@@ -176,7 +119,8 @@ class DriveService {
     do {
       final fileList = await _driveApi!.files.list(
         spaces: 'appDataFolder',
-        $fields: 'nextPageToken, files(id, name, size, createdTime)',
+        q: 'trashed = false',
+        $fields: 'nextPageToken, files(id, name, size, createdTime, modifiedTime, sha256Checksum)',
         pageToken: pageToken,
         pageSize: 1000,
       );
@@ -190,24 +134,52 @@ class DriveService {
     return allFiles;
   }
 
-  /// Downloads an encrypted file from Google Drive to a local file destination with 3-retry resilience.
+  final _downloading = <String>{};
+  @override
   Future<void> downloadEncryptedFile({
     required String fileId,
     required File destinationFile,
   }) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
-    await _withRetry(() async {
-      final drive.Media media = await _driveApi!.files.get(
-        fileId,
-        downloadOptions: drive.DownloadOptions.fullMedia,
-      ) as drive.Media;
-
-      final outSink = destinationFile.openWrite();
-      await outSink.addStream(media.stream);
-      await outSink.flush();
-      await outSink.close();
-    });
+    final api = _driveApi!;
+    final account = _currentUser!.id;
+    if (!_downloading.add(fileId)) throw StateError('Download already active');
+    try {
+      final info = await _withRetry(() async => (await api.files.get(fileId,
+          $fields: 'name,size,sha256Checksum')) as drive.File);
+      final size = int.parse(info.size!);
+      final digest = info.sha256Checksum;
+      final resumable = digest != null && info.name != 'vault.db';
+      final root = await getTemporaryDirectory();
+      final key = sha256.convert(utf8.encode('$account/$fileId/$digest'));
+      final part = File('${root.path}/$key.vvpart');
+      try {
+        await _withRetry(() async {
+          if (_currentUser?.id != account) throw StateError('Account changed');
+          final offset = resumable && await part.exists() ? await part.length() : 0;
+          if (offset < size) {
+            final response = await api.files.get(fileId, downloadOptions: offset == 0
+                ? drive.DownloadOptions.fullMedia
+                : drive.PartialDownloadOptions(drive.ByteRange(offset, size - 1))) as drive.Media;
+            await response.stream.timeout(const Duration(seconds: 60)).pipe(
+                part.openWrite(mode: offset == 0 ? FileMode.write : FileMode.append));
+          }
+          final actual = await part.length();
+          if (actual < size) throw const FormatException('Incomplete download');
+          if (actual != size || (digest != null && (await sha256.bind(part.openRead()).first).toString() != digest)) {
+            await part.delete();
+            throw const FormatException('Drive checksum does not match');
+          }
+          if (_currentUser?.id != account) throw StateError('Account changed');
+          await part.rename(destinationFile.path);
+        });
+      } finally {
+        if (!resumable && await part.exists()) await part.delete();
+      }
+    } finally {
+      _downloading.remove(fileId);
+    }
   }
 
   /// Deletes a cloud backup from Google Drive.
@@ -232,9 +204,7 @@ class DriveService {
       final chunk = fileIds.sublist(i, end);
 
       await Future.wait(chunk.map((id) async {
-        try {
-          await _driveApi!.files.delete(id);
-        } catch (_) {}
+        await _driveApi!.files.delete(id);
         deletedCount++;
         onProgress?.call(deletedCount, fileIds.length);
       }));
@@ -266,9 +236,7 @@ class DriveService {
         final chunk = fileIds.sublist(i, end);
 
         await Future.wait(chunk.map((id) async {
-          try {
-            await _driveApi!.files.delete(id);
-          } catch (_) {}
+          await _driveApi!.files.delete(id);
           passDeleted++;
           totalWipedOverall++;
           onProgress?.call(totalWipedOverall, totalWipedOverall + (passTotal - passDeleted));
@@ -276,28 +244,8 @@ class DriveService {
       }
     }
 
-    try {
-      await _driveApi!.files.emptyTrash();
-    } catch (_) {}
+
 
     return totalWipedOverall;
-  }
-
-  /// Downloads the SQLite DB backup from Google Drive and restores it to local storage.
-  Future<void> restoreDatabaseBackup(File localDbDest) async {
-    if (_driveApi == null) throw Exception('Google Drive is not connected');
-
-    final existingFiles = await _driveApi!.files.list(
-      spaces: 'appDataFolder',
-      q: "name = 'vault.db'",
-      $fields: 'files(id)',
-    );
-
-    if (existingFiles.files != null && existingFiles.files!.isNotEmpty) {
-      final fileId = existingFiles.files!.first.id!;
-      await downloadEncryptedFile(fileId: fileId, destinationFile: localDbDest);
-    } else {
-      throw Exception('No vault.db backup found on Google Drive.');
-    }
   }
 }

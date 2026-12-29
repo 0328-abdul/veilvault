@@ -1,49 +1,58 @@
-# VeilVault Implementation Plan
+# VeilVault implementation and release checklist
 
-## Phase 1 – Project Foundation
-1. **Flutter Project Initialization:** Setup the `veilvault` flutter application.
-2. **Android Configuration:** Configure minimum SDK (min 23 for Android Keystore support), permissions (`INTERNET` for Drive, local storage access), and standard build properties.
-3. **Architecture:** Use Feature-First folder structure. Implement state management using `flutter_riverpod` and routing using `go_router`.
-4. **Theme & UI:** Implement Dark theme with charcoal backgrounds and gold accents using Material 3 `ThemeData`.
-5. **Basic Screens:** Scaffold Home, Encrypt, Vault, Cloud Backups, and Settings screens with placeholder content.
+## 1. Data protection
 
-## Phase 2 – Encryption Engine
-1. **Libsodium Integration:** Integrate the `sodium_libs` package to access standard cryptographic primitives.
-2. **Key Derivation:** Implement `Argon2id` to derive a 256-bit encryption key from the user's master password + a random 128-bit salt.
-3. **Encryption (XChaCha20-Poly1305):** 
-   - Small files: direct encryption using `crypto_aead_xchacha20poly1305_ietf`.
-   - Large files/Videos: streaming encryption using `crypto_secretstream_xchacha20poly1305` (pushing chunks to prevent OOM errors).
-4. **Decryption Logic:** Reverse the process using the generated parameters (salt, nonce/header) appended to the file.
-5. **Versioned File Format:**
-   - Byte 0: Version number (0x01)
-   - Bytes 1-16: Salt (16 bytes)
-   - Bytes 17-40: Nonce (24 bytes) OR Secretstream Header (24 bytes)
-   - Bytes 41+: Ciphertext (with authentication tags included by Libsodium)
-6. **Testing:** Write Dart unit tests for the cryptography service ensuring perfect round-trip data retention and failure on bit-flips/wrong passwords.
+- [x] Encrypt new metadata snapshots, validate checksums and stage downloads.
+- [x] Require an exact content URI and size for source deletion. Keep the original on failure.
+- [x] Invalidate protected routes when locking. Disable debug signing for release.
+- [ ] Verify Move with duplicate filenames, revoked permissions and canceled system prompts on Android.
 
-## Phase 3 – Local Vault
-1. **File Selection:** Integrate `image_picker` or `file_picker` for selecting photos and videos.
-2. **Local Storage:** Use `path_provider` to get `getApplicationDocumentsDirectory` for safe local app-only storage of encrypted files.
-3. **SQLite Metadata:** Implement `sqflite` database (`vault.db`) to map original filenames/metadata to encrypted local files.
-4. **Vault Gallery UI:** Display available encrypted files. 
-5. **Decryption & Viewing:** Implement temporary decryption strictly in memory (or a highly volatile secure temp file) to view the image/video within the app.
+## 2. Backup and recovery
 
-## Phase 4 – Security
-1. **Master Password & Android Keystore:** Implement `flutter_secure_storage` which wraps the Android Keystore.
-2. **Biometric Unlock:** Integrate `local_auth` to unlock the app via fingerprint/face recognition. 
-   - Flow: Password -> Derive Key -> Encrypt Key with Keystore -> Unlock with Biometrics -> Decrypt Key -> Keep in memory while app is open.
-3. **Recovery Workflow:** Educate the user on password retention. No password = no recovery.
-4. **Temporary Decrypted Files:** Ensure any temporary viewing file is zeroed out or securely deleted immediately after the view is closed.
+- [x] Keep versioned indexes, merge verified records transactionally and remap folder IDs.
+- [x] Preserve access to older SQLite metadata backups and show their format.
+- [ ] Validate restore with old and new backups on a separate installation using real Google Drive.
+- [x] Manage index retention, stream offline archives, resume queued uploads and retry ranged downloads.
+- [ ] Test queued upload status and range recovery with an isolated Google account.
+- [ ] Verify interrupted backup, storage exhaustion and concurrent account changes.
 
-## Phase 5 – Google Drive
-1. **Google OAuth:** Use `google_sign_in` with `drive.appdata` or `drive.file` scope.
-2. **Drive API Integration:** Use `googleapis` (Drive v3) to connect authenticated clients.
-3. **Uploads:** Stream locally encrypted files to the Google Drive cloud using `Media` uploads.
-4. **Cloud Backups UI:** List Google Drive files from the app folder, show sync status, download functionality, and delete functionality.
-5. **Resilience:** Add retry policies for uploads/downloads to handle interrupted network connections.
+## 3. Authentication
 
-## Phase 6 – Testing & Refinement
-1. Complete system tests for correct/incorrect passwords.
-2. Verify large video streaming encryption memory usage.
-3. Test Cloud Sync resilience (turn off Wi-Fi mid-upload).
-4. Verify Android permissions and release configuration.
+- [x] Opt-in authentication-bound biometric wrapping, legacy migration, password retry delay and timed locking.
+- [ ] Test enrollment changes, invalidated keys and legacy credential migration on hardware.
+- [x] Test staged password changes, pre-commit cancellation and historical portable archive recovery with synthetic data on Android.
+- [ ] Validate process termination during rotation and recovery with production-sized backups.
+
+## 4. Architecture and performance
+
+- [x] Separate backup controller, serialize cryptographic work on isolates, reduce repeated cloud listings and remove duplicate viewer decryption.
+- [x] Use asynchronous cache traversal and move Android folder scans and copies off the main thread.
+- [ ] Profile large libraries, bulk imports, large video playback and peak memory.
+- [x] Extract gallery queries, previews and scanning. Load ordinary library results in 60-item increments.
+- [x] Use cursor paging for library and category queries.
+
+## 5. Gallery and storage
+
+- [x] Add size totals, sorting, flexible grid sizing, manual lock and import summaries.
+- [x] Use deletion dates for folder retention. Preserve older trashed folders through migration.
+- [x] Add encrypted thumbnail caching, favorites, duplicate detection, persistent list/grid preferences and richer details.
+- [ ] Test accessibility and tablet layouts.
+
+## 6. Automation
+
+- [x] Add account-specific daily foreground backups with optional Wi-Fi and charging checks at startup of each scheduled job.
+- [x] Design a background upload queue for already encrypted snapshots. Keep plaintext credentials out of background jobs.
+- [x] Pause, resume or cancel full backup and restore between files.
+- [x] Store foreground sync events per item with a bounded local history.
+- [x] Include individual background job events in that history.
+
+## 7. Release
+
+- [x] Add host regression tests and a separate Android integration test package.
+- [x] Migrate from sodium_libs to sodium 4.1.5+1 and run the Android round-trip scenario.
+- [ ] Verify against a frozen archive produced by an earlier app build.
+- [ ] Run integration tests, lifecycle checks and upgrade tests with synthetic data before using a live vault.
+- [x] Set candidate version to 3.0.0+7 without changing production application ID.
+- [x] Build the unsigned release APK and Android App Bundle locally.
+- [ ] Supply existing release signing credentials, verify the certificate and OAuth client, validate the signed bundle.
+- [ ] Review remaining Android permissions and privacy disclosures before publishing.

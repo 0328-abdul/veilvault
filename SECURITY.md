@@ -1,29 +1,27 @@
-# VeilVault Security Model
+# VeilVault security model
 
-## Threat Model & Assumptions
-VeilVault is designed to protect personal photos and videos against the following threats:
-1. **Cloud Compromise:** If the user's Google Drive account is compromised, the attacker only sees unreadable encrypted binary blobs.
-2. **Device Loss (Powered Off):** Without the master password or biometric authentication, files stored on the device cannot be decrypted.
-3. **Data Interception:** Files are encrypted *before* they touch the network. TLS secures the transport, but the underlying data is already encrypted.
+## Local data
 
-### Out of Scope Threats
-- **Compromised Host Device (Rooted/Malware):** If the device itself has malware with root access, it may capture keystrokes, memory, or decrypted files when the app is actively unlocked.
-- **Shoulder Surfing / Coercion:** Physical coercion to unlock the vault.
+Media is stored under random names in private application storage. Version 1 files contain a version byte, a 16-byte random salt, and a libsodium XChaCha20-Poly1305 secretstream. File keys use Argon2id with the interactive limits. Changing these parameters requires a versioned migration.
 
-## Cryptographic Design
-- **Library:** `sodium_libs` (Libsodium standard cryptographic library).
-- **Key Derivation (KDF):** `Argon2id` is used to derive a 256-bit (32-byte) master encryption key from the user's master password.
-- **Symmetric Encryption:** `XChaCha20-Poly1305` is used for authenticated encryption.
-- **Large File Handling:** Videos and large files use Libsodium's `secretstream` API (`crypto_secretstream_xchacha20poly1305`) to encrypt data in memory-safe chunks, preventing Out-Of-Memory (OOM) errors on mobile devices.
-- **Uniqueness:** A new random 128-bit Salt is generated per file. A new random Nonce (or Secretstream header) is generated per file. 
+SQLite stores filenames, folder names, timestamps and sizes in plaintext inside the app sandbox. Android app backup is disabled. The app does not protect data against a compromised OS or an attacker with access to the unlocked process.
 
-## Key Management
-- The plaintext Master Password is **never** saved to disk.
-- The derived Master Key is kept in RAM only while the app is unlocked.
-- For biometric unlock, a random high-entropy "App Key" is generated. This App Key encrypts the derived Master Key. The App Key is then safely stored in the hardware-backed **Android Keystore** (via `flutter_secure_storage`).
-- Access to the Keystore requires biometric authentication. Thus, the OS unlocks the App Key, which unlocks the Master Key, which decrypts the files.
+The master password is used during an unlocked session. Dart strings cannot be reliably erased from memory. The local verifier and user settings use flutter_secure_storage. New biometric enrollment is opt-in and wraps the password using an Android Keystore AES-GCM key requiring authentication for each use. Successful legacy biometric migration replaces the earlier secure-storage password entry. Users with a legacy entry can disable biometrics to remove it. Keep a separate copy of the password. Enrollment changes or device changes may require password login.
 
-## Privacy Guarantees
-- No Firebase, no analytics, no crashlytics, no ad SDKs.
-- No network requests are made outside of the Google Drive API.
-- All temporary files created during decryption for viewing are placed in a secure cache directory and are securely overwritten (zero-filled) and deleted when the view is closed.
+## Drive backups
+
+The vault uses a separate secure-storage verifier slot during password changes. Replacement files are authenticated before committing new filenames and the verifier slot together in SQLite. If the process stops before the commit, the previous credentials and references remain active. Cleanup of unused encrypted copies is retried on startup. Rotation does not revoke access to previously exported backups.
+
+New backups contain encrypted files and an encrypted version 2 JSON index. Drive can observe object counts, sizes and times. Existing vault.db backups can contain readable metadata. Updating the app does not remove those backups. Review legacy backups before deciding to remove cloud data.
+
+A backup index references shared blobs. Removing one blob can prevent recovery from multiple snapshots. A successful new snapshot does not imply that all older snapshots remain recoverable. The restore process authenticates referenced files and merges their metadata in a transaction. A failed restore can leave verified, unindexed encrypted files for a retry.
+
+## Queued transfers and local metadata
+
+The optional queue keeps its encrypted index, opaque blob IDs, hashes and resumable upload URLs in app-private storage. The worker requests authorization from the connected Google account. It does not store the vault password in work input. Android can delay jobs. Vault changes during an upload can invalidate a snapshot. Cancel pending work before removing files or rotating credentials. Partial encrypted downloads may remain in the private cache for a retry.
+
+The SQLite database also holds favorite flags and recent sync events. Image previews are cached encrypted on disk. The duplicate scanner temporarily decrypts one candidate at a time. Portable archives expose random object names and lengths and require the password used at export.
+
+## Viewing and export
+
+Viewing uses temporary plaintext files. Cleanup unlinks files and retries cache cleanup on launch. Flash storage, filesystem caches and external viewers prevent a guarantee of secure erasure. Gallery exports, source originals and copies made by other apps remain outside the vault. Use Copy until you have verified recovery on another installation.

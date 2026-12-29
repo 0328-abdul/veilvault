@@ -22,7 +22,7 @@ class VaultDatabase {
 
     return await openDatabase(
       path,
-      version: 4,
+      version: 6,
       onCreate: _createDB,
       onUpgrade: _onUpgrade,
     );
@@ -35,7 +35,8 @@ CREATE TABLE vault_folders (
   name TEXT NOT NULL,
   parentId INTEGER,
   createdAt TEXT NOT NULL,
-  isDeleted INTEGER NOT NULL DEFAULT 0
+  isDeleted INTEGER NOT NULL DEFAULT 0,
+  deletedAt TEXT
 )
 ''');
 
@@ -50,11 +51,37 @@ CREATE TABLE vault_files (
   isSyncedToCloud INTEGER NOT NULL,
   isDeleted INTEGER NOT NULL DEFAULT 0,
   deletedAt TEXT,
+  favorite INTEGER NOT NULL DEFAULT 0,
   folderId INTEGER
 )
 ''');
 
     await _createIndexes(db);
+    await _createLibraryTables(db);
+  }
+
+  Future<void> _createLibraryTables(Database db) async {
+    await db.execute('CREATE TABLE vault_state (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    await db.execute('CREATE TABLE rotation_cleanup (name TEXT PRIMARY KEY)');
+    await db.execute('CREATE TABLE sync_log (id INTEGER PRIMARY KEY, blob TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL)');
+    await db.execute('CREATE INDEX files_by_date ON vault_files(isDeleted, createdAt DESC, id DESC)');
+    await db.execute('CREATE INDEX sync_by_blob ON sync_log(blob, id DESC)');
+  }
+
+  Future<String> credentialSlot() async {
+    final rows = await (await database).query('vault_state',
+        where: 'name = ?', whereArgs: ['credentials']);
+    return rows.isEmpty ? 'master_key_hash' : rows.single['value'] as String;
+  }
+
+  Future<void> recordSync(String name, String event) async {
+    final db = await database;
+    await db.transaction((tx) async {
+      await tx.insert('sync_log', {
+        'blob': name, 'action': event, 'at': DateTime.now().toUtc().toIso8601String(),
+      });
+      await tx.rawDelete('DELETE FROM sync_log WHERE id <= (SELECT max(id) - 10000 FROM sync_log)');
+    });
   }
 
   Future<void> _createIndexes(Database db) async {
@@ -81,6 +108,16 @@ CREATE TABLE IF NOT EXISTS vault_folders (
       try {
         await db.execute('ALTER TABLE vault_files ADD COLUMN folderId INTEGER');
       } catch (_) {}
+    }
+    if (oldVersion < 6) {
+      await db.execute('ALTER TABLE vault_files ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0');
+      await _createLibraryTables(db);
+    }
+    if (oldVersion < 5) {
+      await db.execute('ALTER TABLE vault_folders ADD COLUMN deletedAt TEXT');
+      await db.update('vault_folders', {'deletedAt': DateTime.now().toIso8601String()},
+          where: 'isDeleted = 1');
+      await db.execute('UPDATE vault_files SET folderId = NULL WHERE folderId IS NOT NULL AND folderId NOT IN (SELECT id FROM vault_folders)');
     }
     if (oldVersion < 4) {
       await _createIndexes(db);
@@ -167,7 +204,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
     await db.update(
       'vault_folders',
-      {'isDeleted': 1},
+      {'isDeleted': 1, 'deletedAt': now},
       where: 'id = ?',
       whereArgs: [id],
     );
@@ -201,7 +238,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     final db = await instance.database;
     await db.update(
       'vault_folders',
-      {'isDeleted': 0},
+      {'isDeleted': 0, 'deletedAt': null},
       where: 'id = ?',
       whereArgs: [folderId],
     );
@@ -305,7 +342,9 @@ CREATE TABLE IF NOT EXISTS vault_folders (
     final cutoff = DateTime.now().subtract(maxAge).toIso8601String();
     return await db.delete(
       'vault_folders',
-      where: 'isDeleted = 1 AND createdAt <= ?',
+      where: 'isDeleted = 1 AND deletedAt <= ? '
+          'AND NOT EXISTS (SELECT 1 FROM vault_files WHERE folderId = vault_folders.id) '
+          'AND NOT EXISTS (SELECT 1 FROM vault_folders child WHERE child.parentId = vault_folders.id)',
       whereArgs: [cutoff],
     );
   }
@@ -333,7 +372,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
     if (folderId != null) {
       final folderRows = await db.query('vault_folders', columns: ['isDeleted'], where: 'id = ?', whereArgs: [folderId]);
-      if (folderRows.isNotEmpty && folderRows.first['isDeleted'] == 1) {
+      if (folderRows.isEmpty || folderRows.first['isDeleted'] == 1) {
         folderId = null; // Parent folder is in Trash -> Restore to Root Vault
       }
     }
@@ -374,7 +413,7 @@ CREATE TABLE IF NOT EXISTS vault_folders (
 
   Future<void> close() async {
     final db = await instance.database;
-    db.close();
+    await db.close();
     _database = null;
   }
 

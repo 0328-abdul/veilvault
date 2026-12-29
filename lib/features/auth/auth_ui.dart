@@ -19,6 +19,16 @@ class _AuthScreenState extends State<AuthScreen> {
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
 
+  int _failures = 0;
+  DateTime _retryAfter = DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    _confirmController.dispose();
+    super.dispose();
+  }
+
   bool _isInit = false;
   bool _isVaultSetup = false;
   bool _isLoading = false;
@@ -31,8 +41,16 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _checkVaultStatus() async {
-    final isSetup = await widget.authService.isVaultInitialized();
+    final bool isSetup;
+    try {
+      isSetup = await widget.authService.isVaultInitialized();
+    } catch (_) {
+      if (mounted) setState(() => _errorMessage = 'Secure storage is unavailable. Existing files have been preserved.');
+      return;
+    }
+    if (!mounted) return;
     setState(() {
+      _errorMessage = null;
       _isVaultSetup = isSetup;
       _isInit = true;
     });
@@ -45,7 +63,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Future<void> _tryBiometricUnlock({bool isAutoPrompt = false}) async {
     try {
       final password = await widget.authService.authenticateWithBiometrics();
-      if (password != null) {
+      if (mounted && password != null) {
         widget.onUnlocked(password);
       }
     } catch (e) {
@@ -67,6 +85,7 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _handleSetup() async {
+    if (_isLoading) return;
     final pass = _passwordController.text.trim();
     final confirm = _confirmController.text.trim();
 
@@ -84,11 +103,24 @@ class _AuthScreenState extends State<AuthScreen> {
       _errorMessage = null;
     });
 
-    await widget.authService.setupMasterPassword(pass);
-    widget.onUnlocked(pass);
+    try {
+      await widget.authService.setupMasterPassword(pass);
+      if (mounted) widget.onUnlocked(pass);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Could not save the password. Please retry.';
+      });
+    }
   }
 
   Future<void> _handleUnlock() async {
+    if (_isLoading) return;
+    if (DateTime.now().isBefore(_retryAfter)) {
+      setState(() => _errorMessage = 'Please wait 30 seconds before trying again.');
+      return;
+    }
     final pass = _passwordController.text.trim();
 
     setState(() {
@@ -96,13 +128,23 @@ class _AuthScreenState extends State<AuthScreen> {
       _errorMessage = null;
     });
 
-    final isValid = await widget.authService.verifyPassword(pass);
+    final bool isValid;
+    try {
+      isValid = await widget.authService.verifyPassword(pass);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to read vault credentials. Please retry.';
+      });
+      return;
+    }
     if (isValid) {
-      if (await widget.authService.isBiometricsAvailable()) {
-        await widget.authService.enableBiometrics(pass);
-      }
-      widget.onUnlocked(pass);
+      if (mounted) widget.onUnlocked(pass);
     } else {
+      if (!mounted) return;
+      _failures++;
+      if (_failures >= 5) _retryAfter = DateTime.now().add(const Duration(seconds: 30));
       setState(() {
         _isLoading = false;
         _errorMessage = 'Incorrect Master Password';
@@ -112,6 +154,18 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isInit && _errorMessage != null) {
+      return Scaffold(body: SafeArea(child: Center(child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(_errorMessage!, textAlign: TextAlign.center),
+          FilledButton(onPressed: () {
+            setState(() => _errorMessage = null);
+            _checkVaultStatus();
+          }, child: const Text('Retry')),
+        ]),
+      ))));
+    }
     if (!_isInit) {
       return const Scaffold(
         body: Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))),
@@ -148,13 +202,15 @@ class _AuthScreenState extends State<AuthScreen> {
                 Text(
                   _isVaultSetup
                       ? 'Enter your master password to access your encrypted files'
-                      : 'Create a password to encrypt your vault. Do NOT lose this password!',
+                      : 'Use your original password to recover an existing backup. For a new vault, choose a long, unique passphrase. Lost passwords cannot be reset.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: Colors.white60),
                 ),
                 const SizedBox(height: 32),
                 TextField(
                   controller: _passwordController,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   obscureText: true,
                   decoration: InputDecoration(
                     labelText: 'Master Password',
@@ -167,6 +223,11 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
                 if (!_isVaultSetup) ...[
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _passwordController,
+                    builder: (_, value, child) => Text(value.text.trim().length < 12
+                        ? 'Aim for at least 12 characters' : 'Use a unique passphrase'),
+                  ),
                   const SizedBox(height: 16),
                   TextField(
                     controller: _confirmController,

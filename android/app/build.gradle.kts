@@ -5,6 +5,8 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val signingPath = System.getenv("VEILVAULT_KEYSTORE")
+
 android {
     namespace = "com.example.veilvault"
     compileSdk = flutter.compileSdkVersion
@@ -17,15 +19,29 @@ android {
 
     defaultConfig {
         applicationId = "com.example.veilvault"
+        if (System.getenv("VEILVAULT_INTEGRATION_TEST") == "1") {
+            applicationIdSuffix = ".integration"
+        }
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (!signingPath.isNullOrBlank()) {
+            create("production") {
+                storeFile = file(signingPath)
+                storePassword = System.getenv("VEILVAULT_STORE_PASSWORD")
+                keyAlias = System.getenv("VEILVAULT_KEY_ALIAS")
+                keyPassword = System.getenv("VEILVAULT_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("production")
         }
     }
 }
@@ -41,5 +57,9 @@ flutter {
 }
 
 dependencies {
+    implementation("com.google.guava:guava:33.3.1-android")
+    implementation("androidx.work:work-runtime:2.8.1")
+    implementation("com.google.android.gms:play-services-auth:21.0.0")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.documentfile:documentfile:1.0.1")
 }

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
-import 'package:sodium_libs/sodium_libs_sumo.dart';
+import 'package:sodium/sodium_sumo.dart';
 
 import 'features/auth/auth_service.dart';
 import 'features/auth/auth_ui.dart';
@@ -35,18 +35,28 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initSharingIntent();
-    _initializeServices();
+    _start();
+  }
+
+  bool _startupFailed = false;
+
+  Future<void> _start() async {
+    try {
+      await _initializeServices();
+    } catch (_) {
+      if (mounted) setState(() => _startupFailed = true);
+    }
   }
 
   void _initSharingIntent() {
     _intentSubscription = ReceiveSharingIntent.instance.getMediaStream().listen((List<SharedMediaFile> value) {
-      if (value.isNotEmpty) {
+      if (mounted && value.isNotEmpty) {
         setState(() => _pendingSharedMedia = value);
       }
     });
 
     ReceiveSharingIntent.instance.getInitialMedia().then((List<SharedMediaFile> value) {
-      if (value.isNotEmpty) {
+      if (mounted && value.isNotEmpty) {
         setState(() => _pendingSharedMedia = value);
       }
     });
@@ -60,21 +70,31 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
 
   @override
   void dispose() {
+    _lockTimer?.cancel();
     _intentSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
+  Timer? _lockTimer;
+  DateTime? _deadline;
+
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) async {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      if (_securitySettingsService != null && _masterPassword != null) {
-        if (!_securitySettingsService!.isIntentionalBackground) {
-          final autoLock = await _securitySettingsService!.isAutoLockEnabled();
-          if (autoLock) {
-            _lockVault();
-          }
-        }
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final settings = _securitySettingsService;
+    if (_masterPassword == null || settings == null || !settings.autoLock) return;
+    if (state == AppLifecycleState.resumed) {
+      _lockTimer?.cancel();
+      if (_deadline != null && !DateTime.now().isBefore(_deadline!)) _lockVault();
+      _deadline = null;
+    } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
+      if (_deadline != null || settings.isIntentionalBackground) return;
+      if (settings.lockDelay == 0) {
+        _lockVault();
+      } else {
+        final delay = Duration(seconds: settings.lockDelay);
+        _deadline = DateTime.now().add(delay);
+        _lockTimer = Timer(delay, _lockVault);
       }
     }
   }
@@ -88,9 +108,12 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     final vaultServ = VaultService(encryptor, repo, securitySettingsService: secSettings);
 
     await repo.wipeAllTempDecryptedFiles();
+    await vaultServ.rotation.cleanup();
     await vaultServ.autoPurgeOldTrash();
+    await secSettings.loadLockSettings();
     await secSettings.applyInitialSecuritySettings();
 
+    if (!mounted) return;
     setState(() {
       _vaultService = vaultServ;
       _authService = AuthService(sodium: sodium);
@@ -107,14 +130,21 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   }
 
   void _lockVault() {
+    _lockTimer?.cancel();
+    _deadline = null;
+    if (!mounted || _masterPassword == null) return;
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     setState(() {
       _masterPassword = null;
+      _vaultService?.backups.cancel();
     });
   }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      key: ValueKey(_masterPassword != null),
       title: 'VeilVault',
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -129,7 +159,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
         ),
         useMaterial3: true,
       ),
-      home: !_isInit
+      home: _startupFailed ? Scaffold(body: Center(child: ElevatedButton(onPressed: () { setState(() => _startupFailed = false); _start(); }, child: const Text('Vault unavailable. Retry initialization')))) : !_isInit
         ? const Scaffold(body: Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))))
         : _masterPassword == null
             ? AuthScreen(

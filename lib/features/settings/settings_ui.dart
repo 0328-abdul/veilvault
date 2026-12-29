@@ -62,6 +62,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       } catch (_) {}
     }
 
+    if (!mounted) return;
     setState(() {
       _flagSecureEnabled = flagSecure;
       _autoLockEnabled = autoLock;
@@ -91,6 +92,58 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
     }
+  }
+
+  Future<void> _changePassword() async {
+    final service = widget.vaultService!;
+    final current = TextEditingController();
+    final next = TextEditingController();
+    final confirm = TextEditingController();
+    final changed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        String? error;
+        bool busy = false;
+        String progress = '';
+        return StatefulBuilder(builder: (ctx, update) => PopScope(
+          canPop: !busy,
+          child: AlertDialog(
+            title: const Text('Change master password'),
+            content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('All local files, including trash, will be re-encrypted. Keep the old password for older backups. Biometric unlock will be disabled. Create a fresh backup after signing in again.'),
+              for (final field in [(current, 'Current password'), (next, 'New password (12+ characters)'), (confirm, 'Repeat new password')])
+                TextField(controller: field.$1, enabled: !busy, obscureText: true,
+                    autocorrect: false, enableSuggestions: false,
+                    decoration: InputDecoration(labelText: field.$2)),
+              if (busy) ...[const LinearProgressIndicator(), Text(progress)],
+              if (error != null) Text(error!, style: const TextStyle(color: Colors.redAccent)),
+            ])),
+            actions: [
+              TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('Cancel')),
+              FilledButton(onPressed: busy ? null : () async {
+                if (next.text != confirm.text || service.backups.busy) {
+                  update(() => error = service.backups.busy ? 'Wait for the current transfer.' : 'New passwords must match.');
+                  return;
+                }
+                update(() { busy = true; error = null; });
+                try {
+                  await service.rotation.change(widget.authService, current.text, next.text,
+                      () => !mounted || !ctx.mounted,
+                      (done, total) { if (ctx.mounted) update(() => progress = 'Verified $done of $total'); });
+                  if (ctx.mounted) Navigator.pop(ctx, true);
+                } catch (e) {
+                  if (ctx.mounted) update(() { busy = false; error = e.toString(); });
+                }
+              }, child: const Text('Change password')),
+            ],
+          ),
+        ));
+      },
+    );
+    if (changed == true && mounted) widget.onLockVault();
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    for (final field in [current, next, confirm]) { field.dispose(); }
   }
 
   Future<void> _toggleBiometrics(bool value) async {
@@ -169,6 +222,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   color: Theme.of(context).colorScheme.surface,
                   child: Column(
                     children: [
+                      if (widget.vaultService != null)
+                        ListTile(leading: const Icon(Icons.password), title: const Text('Change master password'),
+                            onTap: _changePassword),
                       SwitchListTile(
                         secondary: const Icon(Icons.security, color: Color(0xFFFFD700)),
                         title: const Text('Prevent Screenshots & Screen Recording'),
@@ -197,15 +253,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       const Divider(height: 1),
                       SwitchListTile(
                         secondary: const Icon(Icons.run_circle_outlined, color: Colors.redAccent),
-                        title: const Text('Panic Quit (Auto-Lock)'),
+                        title: const Text('Auto-lock'),
                         subtitle: const Text(
-                          'Instantly lock the vault when the app is backgrounded, minimized, or screen turns off.',
+                          'Lock when the app goes into the background.',
                           style: TextStyle(fontSize: 12, color: Colors.white60),
                         ),
                         value: _autoLockEnabled,
                         activeColor: Colors.redAccent,
                         onChanged: _toggleAutoLock,
                       ),
+                      if (_autoLockEnabled)
+                        ListTile(
+                          title: const Text('Lock after'),
+                          trailing: DropdownButton<int>(
+                            value: widget.securitySettingsService.lockDelay,
+                            items: [
+                              for (final seconds in [0, 15, 60, 300])
+                                DropdownMenuItem(value: seconds, child: Text(seconds == 0 ? 'Immediately' : '$seconds seconds')),
+                            ],
+                            onChanged: (value) async {
+                              if (value == null) return;
+                              await widget.securitySettingsService.setLockDelay(value);
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -237,9 +309,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       const Divider(height: 1),
                       SwitchListTile(
                         secondary: const Icon(Icons.memory, color: Color(0xFFFFD700)),
-                        title: const Text('Show Decrypted RAM / Memory Stats'),
+                        title: const Text('Show temporary storage usage'),
                         subtitle: const Text(
-                          'Display active temporary decrypted file memory counters.',
+                          'Count files in the vault preview cache.',
                           style: TextStyle(fontSize: 12, color: Colors.white60),
                         ),
                         value: _showCacheStats,
@@ -274,7 +346,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 const SizedBox(height: 4),
                                 Text(
                                   _cacheFileCount == 0
-                                      ? '0 Files (0 B) • 100% Clean & Isolated'
+                                      ? 'No preview files found'
                                       : '$_cacheFileCount Active Temp File(s) (${_formatBytes(_cacheSizeBytes)})',
                                   style: TextStyle(
                                     fontSize: 12,
