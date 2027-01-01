@@ -1,4 +1,8 @@
+import 'experience.dart';
+import 'features/vault/vault_db.dart';
+import 'features/vault/cache_maintenance.dart';
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:sodium/sodium_sumo.dart';
@@ -20,11 +24,16 @@ class VeilVaultApp extends StatefulWidget {
 }
 
 class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver {
-  VaultService? _vaultService;
+
   AuthService? _authService;
   DriveService? _driveService;
   SecuritySettingsService? _securitySettingsService;
   String? _masterPassword;
+  AuthService? _activeAuth;
+  VaultService? _activeVault;
+  final _localDrive = DriveService();
+  int _startTab = 0;
+  void _preferencesChanged() { if (mounted) setState(() {}); }
   bool _isInit = false;
 
   List<SharedMediaFile> _pendingSharedMedia = [];
@@ -34,6 +43,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    preferences.addListener(_preferencesChanged);
     _initSharingIntent();
     _start();
   }
@@ -71,11 +81,13 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   @override
   void dispose() {
     _lockTimer?.cancel();
+    preferences.removeListener(_preferencesChanged);
     _intentSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
+  bool _firstUnlock = true;
   Timer? _lockTimer;
   DateTime? _deadline;
 
@@ -88,11 +100,12 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
       if (_deadline != null && !DateTime.now().isBefore(_deadline!)) _lockVault();
       _deadline = null;
     } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
-      if (_deadline != null || settings.isIntentionalBackground) return;
-      if (settings.lockDelay == 0) {
+      if (_deadline != null) return;
+      final seconds = settings.takeBackgroundDelay();
+      if (seconds == 0) {
         _lockVault();
       } else {
-        final delay = Duration(seconds: settings.lockDelay);
+        final delay = Duration(seconds: seconds);
         _deadline = DateTime.now().add(delay);
         _lockTimer = Timer(delay, _lockVault);
       }
@@ -100,6 +113,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   }
 
   Future<void> _initializeServices() async {
+    await preferences.load();
     final sodium = await SodiumSumoInit.init();
 
     final encryptor = FileEncryptor(sodium);
@@ -107,7 +121,12 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     final secSettings = SecuritySettingsService();
     final vaultServ = VaultService(encryptor, repo, securitySettingsService: secSettings);
 
-    await repo.wipeAllTempDecryptedFiles();
+    await CacheMaintenance.coldStart();
+    for (final db in VaultDatabase.spaces) {
+      final space = VaultRepository(db: db);
+      await space.wipeAllTempDecryptedFiles();
+      unawaited(CacheMaintenance.trimPreviews(Directory(await space.vaultDirectoryPath)));
+    }
     await vaultServ.rotation.cleanup();
     await vaultServ.autoPurgeOldTrash();
     await secSettings.loadLockSettings();
@@ -115,7 +134,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
 
     if (!mounted) return;
     setState(() {
-      _vaultService = vaultServ;
+
       _authService = AuthService(sodium: sodium);
       _driveService = DriveService();
       _securitySettingsService = secSettings;
@@ -123,8 +142,36 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     });
   }
 
-  void _onVaultUnlocked(String password) {
+  Future<void> _onVaultUnlocked(String password, AuthService auth, int destination) async {
+    final service = VaultService(
+        FileEncryptor(await SodiumSumoInit.init()), VaultRepository(db: auth.db),
+        securitySettingsService: _securitySettingsService);
+    await service.rotation.unlock(password);
+    if (!auth.primary) {
+      await service.rotation.cleanup();
+      await service.autoPurgeOldTrash();
+    }
+    // Android can deliver the prompt result before Flutter regains focus.
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.inactive) {
+      final ready = Completer<void>();
+      final listener = AppLifecycleListener(onStateChange: (state) {
+        if (state != AppLifecycleState.inactive && !ready.isCompleted) ready.complete();
+      });
+      try {
+        await ready.future.timeout(const Duration(seconds: 2), onTimeout: () {});
+      } finally {
+        listener.dispose();
+      }
+    }
+    if (!mounted || _masterPassword != null ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
     setState(() {
+      _firstUnlock = false;
+      _activeVault = service;
+      _activeAuth = auth;
+      _startTab = destination;
       _masterPassword = password;
     });
   }
@@ -137,39 +184,49 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     PaintingBinding.instance.imageCache.clearLiveImages();
     setState(() {
       _masterPassword = null;
-      _vaultService?.backups.cancel();
+      _securitySettingsService?.isIntentionalBackground = false;
+      _activeVault?.backups.cancel();
+      _activeVault?.backups.cipher.endSession();
+      _activeVault = null;
+      _activeAuth = null;
+      _pendingSharedMedia = [];
     });
   }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      debugShowCheckedModeBanner: false,
       key: ValueKey(_masterPassword != null),
       title: 'VeilVault',
-      theme: ThemeData(
+      themeMode: preferences.mode,
+      theme: ThemeData(useMaterial3: true, colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF876600))),
+      darkTheme: ThemeData(
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF121212),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFFFFD700), // Gold accent
-          surface: Color(0xFF1E1E1E), // Charcoal
+        scaffoldBackgroundColor: preferences.pureBlack ? Colors.black : const Color(0xFF121212),
+        colorScheme: ColorScheme.dark(
+          primary: const Color(0xFFFFD700), // Gold accent
+          surface: preferences.pureBlack ? Colors.black : const Color(0xFF1E1E1E),
         ),
-        appBarTheme: const AppBarTheme(
-          backgroundColor: Color(0xFF121212),
+        appBarTheme: AppBarTheme(
+          backgroundColor: preferences.pureBlack ? Colors.black : const Color(0xFF121212),
           elevation: 0,
         ),
         useMaterial3: true,
       ),
       home: _startupFailed ? Scaffold(body: Center(child: ElevatedButton(onPressed: () { setState(() => _startupFailed = false); _start(); }, child: const Text('Vault unavailable. Retry initialization')))) : !_isInit
-        ? const Scaffold(body: Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))))
+        ? const Scaffold(body: Center(child: CircularProgressIndicator()))
         : _masterPassword == null
             ? AuthScreen(
                 authService: _authService!,
+                  autoPrompt: _firstUnlock,
                 onUnlocked: _onVaultUnlocked,
               )
             : MainNavigationScreen(
-                vaultService: _vaultService!,
-                driveService: _driveService!,
-                authService: _authService!,
+                vaultService: _activeVault!,
+                driveService: _activeAuth!.primary ? _driveService! : _localDrive,
+                startTab: _startTab,
+                authService: _activeAuth!,
                 securitySettingsService: _securitySettingsService!,
                 masterPassword: _masterPassword!,
                 onLockVault: _lockVault,

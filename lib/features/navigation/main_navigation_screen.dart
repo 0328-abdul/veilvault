@@ -9,6 +9,7 @@ import '../vault/vault_service.dart';
 import '../vault/vault_ui.dart';
 
 class MainNavigationScreen extends StatefulWidget {
+  final int startTab;
   final VaultService vaultService;
   final DriveService driveService;
   final AuthService authService;
@@ -19,7 +20,7 @@ class MainNavigationScreen extends StatefulWidget {
   final VoidCallback? onClearSharedMedia;
 
   const MainNavigationScreen({
-    super.key,
+    super.key, this.startTab = 0,
     required this.vaultService,
     required this.driveService,
     required this.authService,
@@ -35,7 +36,7 @@ class MainNavigationScreen extends StatefulWidget {
 }
 
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
-  int _currentIndex = 0;
+  late int _currentIndex = switch (widget.startTab) { 0 => 0, 3 => 2, _ => 1 };
   final GlobalKey<VaultGalleryScreenState> _vaultKey = GlobalKey<VaultGalleryScreenState>();
   final GlobalKey<CloudSyncScreenState> _cloudKey = GlobalKey<CloudSyncScreenState>();
 
@@ -61,12 +62,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         driveService: widget.driveService,
       ),
       CloudSyncScreen(
+        localOnly: !widget.authService.primary, restoreIntent: widget.startTab == 3 ? 0 : widget.startTab,
         key: _cloudKey,
         password: widget.masterPassword,
         driveService: widget.driveService,
         vaultService: widget.vaultService,
       ),
       SettingsScreen(
+        active: _currentIndex == 2,
+        showSetup: widget.startTab == 3,
+        selectTab: _onTabTapped,
         authService: widget.authService,
         securitySettingsService: widget.securitySettingsService,
         masterPassword: widget.masterPassword,
@@ -76,6 +81,21 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ),
     ];
 
+    if (MediaQuery.sizeOf(context).width >= 720) {
+      return Scaffold(body: Row(children: [
+        SafeArea(child: NavigationRail(
+          selectedIndex: _currentIndex, onDestinationSelected: _onTabTapped,
+          labelType: NavigationRailLabelType.all,
+          destinations: const [
+            NavigationRailDestination(icon: Icon(Icons.lock), label: Text('Vault')),
+            NavigationRailDestination(icon: Icon(Icons.cloud), label: Text('Backups')),
+            NavigationRailDestination(icon: Icon(Icons.settings), label: Text('Settings')),
+          ],
+        )),
+        const VerticalDivider(width: 1),
+        Expanded(child: IndexedStack(index: _currentIndex, children: screens)),
+      ]));
+    }
     return Scaffold(
       body: IndexedStack(
         index: _currentIndex,
@@ -84,9 +104,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _currentIndex,
         onTap: _onTabTapped,
-        backgroundColor: const Color(0xFF1E1E1E),
-        selectedItemColor: const Color(0xFFFFD700),
-        unselectedItemColor: Colors.white54,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        selectedItemColor: Theme.of(context).colorScheme.primary,
+        unselectedItemColor: Theme.of(context).colorScheme.onSurfaceVariant,
         items: const [
           BottomNavigationBarItem(
             icon: Icon(Icons.lock),
@@ -94,7 +114,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.cloud),
-            label: 'Cloud Backups',
+            label: 'Backups',
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.settings),

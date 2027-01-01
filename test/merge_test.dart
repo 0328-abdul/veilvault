@@ -4,7 +4,34 @@ import 'package:veilvault/features/cloud_sync/backup_controller.dart';
 import 'package:veilvault/models/vault_file.dart';
 import 'package:veilvault/models/vault_folder.dart';
 
+class MemoryBatch extends Fake implements Batch {
+  final MemoryTransaction tx;
+  MemoryBatch(this.tx);
+  final pending = <(String, Map<String, Object?>)>[];
+
+  @override
+  int get length => pending.length;
+
+  @override
+  void insert(String table, Map<String, Object?> values,
+      {String? nullColumnHack, ConflictAlgorithm? conflictAlgorithm}) {
+    pending.add((table, values));
+  }
+
+  @override
+  Future<List<Object?>> commit({bool? exclusive, bool? noResult, bool? continueOnError}) async {
+    for (final (table, values) in pending) {
+      await tx.insert(table, values);
+    }
+    pending.clear();
+    return [];
+  }
+}
+
 class MemoryTransaction extends Fake implements Transaction {
+  @override
+  Batch batch() => MemoryBatch(this);
+
   final tables = <String, List<Map<String, Object?>>>{
     'vault_files': [],
     'vault_folders': [],

@@ -4,8 +4,10 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import '../auth/auth_service.dart';
+import '../cryptography/content_key.dart';
 import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
+import 'cache_maintenance.dart';
 
 /// The active verifier slot and file references change in a single SQLite
 /// commit. A crash before it leaves the old credentials and files usable.
@@ -14,6 +16,33 @@ class PasswordRotation {
   final VaultRepository repo;
   final FileEncryptor cipher;
   bool busy = false;
+
+  Future<void> unlock(String password) async {
+    final db = await repo.database.database;
+    final rows = await db.query('vault_state', where: "name = 'content_key_v1'");
+    if (rows.isNotEmpty) {
+      cipher.contentKey = await ContentKey.open(cipher.sodium, password, rows.single['value'] as String);
+      return;
+    }
+    // Existing password-only files (including trash) must stay readable
+    // until an explicit full rotation replaces them in one transaction.
+    if ((await db.query('vault_files', columns: ['id'], limit: 1)).isNotEmpty) return;
+    final candidate = await ContentKey.wrap(cipher.sodium, password);
+    final verified = await ContentKey.open(cipher.sodium, password, candidate.envelope);
+    if (verified.secret != candidate.secret) throw StateError('Media key verification failed');
+    final envelope = await db.transaction<String?>((tx) async {
+      final current = await tx.query('vault_state', where: "name = 'content_key_v1'");
+      if (current.isNotEmpty) return current.single['value'] as String;
+      if ((await tx.query('vault_files', columns: ['id'], limit: 1)).isNotEmpty) return null;
+      await tx.insert('vault_state', {'name': 'content_key_v1', 'value': candidate.envelope});
+      return candidate.envelope;
+    });
+    if (envelope != null) {
+      cipher.contentKey = envelope == candidate.envelope
+          ? verified
+          : await ContentKey.open(cipher.sodium, password, envelope);
+    }
+  }
 
   Future<void> cleanup() async {
     final db = await repo.database.database;
@@ -37,7 +66,7 @@ class PasswordRotation {
   }
 
   Future<void> change(AuthService auth, String previous, String next,
-      bool Function() cancelled, void Function(int, int) progress) async {
+      bool Function() cancelled, void Function(int, int) progress, {bool rotateMedia = true}) async {
     if (busy) throw StateError('Password change in progress');
     if (next.trim() != next || next.length < 12 || previous == next) {
       throw const FormatException('Use a different password of at least 12 characters.');
@@ -45,10 +74,18 @@ class PasswordRotation {
     busy = true;
     try {
       if (!await auth.verifyPassword(previous)) throw StateError('Incorrect current password');
+      if (await auth.match(next) != null) throw const FormatException('Use a different password.');
       final db = await repo.database.database;
       final slot = await repo.database.credentialSlot();
+      await unlock(previous);
       final nextSlot = 'credential_${const Uuid().v4()}';
-      final rows = await db.query('vault_files', orderBy: 'id');
+      final quick = !rotateMedia && cipher.contentKey != null;
+      final wrapped = await ContentKey.wrap(cipher.sodium, next,
+          existing: quick ? cipher.contentKey!.secret : null);
+      if ((await ContentKey.open(cipher.sodium, next, wrapped.envelope)).secret != wrapped.secret) {
+        throw StateError('Media key verification failed');
+      }
+      final rows = quick ? <Map<String, Object?>>[] : await db.query('vault_files', orderBy: 'id');
       final root = await repo.vaultDirectoryPath;
       final replacements = <String, String>{};
       if (Platform.isAndroid) {
@@ -72,18 +109,23 @@ class PasswordRotation {
           final output = await repo.createEmptyEncryptedFile();
           final name = p.basename(output.path);
           await db.insert('rotation_cleanup', {'name': name});
-          await cipher.decryptFile(encryptedFile: input, outputFile: plain, password: previous);
-          await cipher.encryptFile(inputFile: plain, outputFile: output, password: next);
+          await cipher.decryptFile(encryptedFile: input, outputFile: plain, password: cipher.mediaPassword(previous));
+          await cipher.encryptFile(inputFile: plain, outputFile: output,
+              password: wrapped.secret, mediaKey: wrapped, verify: true);
           await plain.delete();
-          await cipher.decryptFile(encryptedFile: output, password: next);
           if (await output.length() != row['size']) throw StateError('Verification failed');
           replacements[old] = name;
           progress(replacements.length, rows.length);
         }
+        if (cancelled()) throw StateError('Password change cancelled');
         await auth.prepareCredential(next, nextSlot);
+        if (cancelled()) throw StateError('Password change cancelled');
         if (await auth.isBiometricsEnabled()) await auth.disableBiometrics();
         await db.transaction((tx) async {
-          if (cancelled() || Sqflite.firstIntValue(await tx.rawQuery('SELECT COUNT(*) FROM vault_files')) != rows.length) {
+          final active = await tx.query('vault_state', where: "name = 'credentials'");
+          final current = active.isEmpty ? 'master_key_hash' : active.single['value'];
+          if (current != slot || cancelled() || (!quick &&
+              Sqflite.firstIntValue(await tx.rawQuery('SELECT COUNT(*) FROM vault_files')) != rows.length)) {
             throw StateError('Vault changed or locked. Retry.');
           }
           for (final entry in replacements.entries) {
@@ -91,18 +133,22 @@ class PasswordRotation {
               'encryptedFileName': entry.value, 'isSyncedToCloud': 0,
             }, where: 'encryptedFileName = ?', whereArgs: [entry.key]);
             if (count != 1) throw StateError('Vault changed. Retry.');
-            await tx.update('vault_state', {'value': entry.value}, where: 'value = ?', whereArgs: [entry.key]);
+            await tx.update('vault_state', {'value': entry.value},
+                where: "name GLOB 'import_*' AND value = ?", whereArgs: [entry.key]);
             await tx.insert('vault_state', {'name': 'import_${entry.key}', 'value': entry.value},
                 conflictAlgorithm: ConflictAlgorithm.replace);
             await tx.update('rotation_cleanup', {'name': entry.key},
                 where: 'name = ?', whereArgs: [entry.value]);
           }
+          await tx.insert('vault_state', {'name': 'content_key_v1', 'value': wrapped.envelope},
+              conflictAlgorithm: ConflictAlgorithm.replace);
           await tx.insert('vault_state', {'name': 'credentials', 'value': nextSlot},
               conflictAlgorithm: ConflictAlgorithm.replace);
         });
+        cipher.contentKey = wrapped;
       } finally {
         try {
-          await dir.delete(recursive: true);
+          await CacheMaintenance.releaseScratch(dir);
           await cleanup();
           final active = await repo.database.credentialSlot();
           await auth.removeCredential(active == nextSlot ? slot : nextSlot);

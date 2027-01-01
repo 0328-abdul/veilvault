@@ -2,7 +2,7 @@ name: veilvault
 description: Zero-Knowledge Private Encrypted Vault.
 
 publish_to: 'none'
-version: 3.0.0+7
+version: 3.1.0+8
 
 environment:
   sdk: '>=3.14.0 <4.0.0'
@@ -26,6 +26,7 @@ dependencies:
 
   # Local DB & Files
   sqflite: ^2.3.0
+  sqflite_sqlcipher: ^3.4.1
   path_provider: ^2.1.6
   file_picker: ^8.1.4
 

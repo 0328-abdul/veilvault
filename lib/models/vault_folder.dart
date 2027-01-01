@@ -4,13 +4,14 @@ class VaultFolder {
   final int? parentId;
   final DateTime createdAt;
   final bool isDeleted;
+  final DateTime? deletedAt;
 
   VaultFolder({
     this.id,
     required this.name,
     this.parentId,
     required this.createdAt,
-    this.isDeleted = false,
+    this.isDeleted = false, this.deletedAt,
   });
 
   VaultFolder copyWith({
@@ -25,7 +26,7 @@ class VaultFolder {
       name: name ?? this.name,
       parentId: parentId ?? this.parentId,
       createdAt: createdAt ?? this.createdAt,
-      isDeleted: isDeleted ?? this.isDeleted,
+      isDeleted: isDeleted ?? this.isDeleted, deletedAt: deletedAt,
     );
   }
 
@@ -45,7 +46,7 @@ class VaultFolder {
       name: map['name'] as String,
       parentId: map['parentId'] as int?,
       createdAt: DateTime.parse(map['createdAt'] as String),
-      isDeleted: map['isDeleted'] == 1,
+      isDeleted: map['isDeleted'] == 1, deletedAt: DateTime.tryParse(map['deletedAt']?.toString() ?? ''),
     );
   }
 }

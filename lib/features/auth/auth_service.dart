@@ -1,3 +1,6 @@
+import 'portable_recovery.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
+import '../cryptography/cryptography_service.dart';
 import 'dart:typed_data';
 import 'dart:convert';
 import 'package:flutter/services.dart';
@@ -11,24 +14,30 @@ class AuthService {
   final FlutterSecureStorage _secureStorage;
   final LocalAuthentication _localAuth;
   final SodiumSumo _sodium;
+  final VaultDatabase db;
+  bool get primary => db.space.isEmpty;
+  AuthService forSpace(VaultDatabase space) => AuthService(sodium: _sodium, database: space, secureStorage: _secureStorage);
+  String _slot(String slot) => primary ? slot : '${db.space}_$slot';
 
 
   static const String _keyBiometricsEnabled = 'biometrics_enabled';
   static const String _keyEncryptedMasterKey = 'encrypted_master_key';
 
   AuthService({
+    VaultDatabase? database,
     FlutterSecureStorage? secureStorage,
     LocalAuthentication? localAuth,
     required this._sodium,
-  })  : _secureStorage = secureStorage ?? const FlutterSecureStorage(),
+  })  : db = database ?? VaultDatabase.instance,
+        _secureStorage = secureStorage ?? const FlutterSecureStorage(),
         _localAuth = localAuth ?? LocalAuthentication();
 
   /// Checks if a master password has already been set up for this vault.
   Future<bool> isVaultInitialized() async {
-    final slot = await VaultDatabase.instance.credentialSlot();
-    final hash = await _secureStorage.read(key: slot);
+    final slot = await db.credentialSlot();
+    final hash = await _secureStorage.read(key: _slot(slot));
     if (hash == null && (slot != 'master_key_hash' ||
-        (await (await VaultDatabase.instance.database).query('vault_files', columns: ['id'], limit: 1)).isNotEmpty)) {
+        (await (await db.database).query('vault_files', columns: ['id'], limit: 1)).isNotEmpty)) {
       throw StateError('Secure credential unavailable. Existing vault preserved.');
     }
     return hash != null;
@@ -37,7 +46,7 @@ class AuthService {
   /// Sets up the initial master password for a new vault.
   Future<void> setupMasterPassword(String password) async {
     if (await isVaultInitialized()) throw StateError('Vault already initialized');
-    await prepareCredential(password, await VaultDatabase.instance.credentialSlot());
+    await prepareCredential(password, await db.credentialSlot());
   }
 
   Future<void> prepareCredential(String password, String slot) async {
@@ -46,18 +55,18 @@ class AuthService {
       'salt': base64Encode(salt),
       'hash': await _verifier(password, salt),
     };
-    await _secureStorage.write(
-      key: slot,
-      value: jsonEncode(payload),
-    );
-
+    final encoded = jsonEncode(payload);
+    await _secureStorage.write(key: _slot(slot), value: encoded);
+    if (await _secureStorage.read(key: _slot(slot)) != encoded) {
+      throw StateError('Could not persist the new credential. Retry before locking.');
+    }
   }
 
-  Future<void> removeCredential(String slot) => _secureStorage.delete(key: slot);
+  Future<void> removeCredential(String slot) => _secureStorage.delete(key: _slot(slot));
 
   /// Verifies if the entered password matches the vault master password.
   Future<bool> verifyPassword(String password) async {
-    final rawData = await _secureStorage.read(key: await VaultDatabase.instance.credentialSlot());
+    final rawData = await _secureStorage.read(key: _slot(await db.credentialSlot()));
     if (rawData == null) return false;
 
     final data = jsonDecode(rawData) as Map<String, dynamic>;
@@ -95,14 +104,76 @@ class AuthService {
       });
   }
 
+  Future<AuthService?> match(String password) async {
+    if (await verifyPassword(password)) return this;
+    for (final other in VaultDatabase.spaces) {
+      if (other == db) continue;
+      final candidate = forSpace(other);
+      if (await candidate.verifyPassword(password)) return candidate;
+    }
+    return null;
+  }
+
+  Future<void> createSpace(int index, String password) async {
+    if (!primary || index < 1 || password.length < 12 || password != password.trim() ||
+        await match(password) != null) {
+      throw const FormatException('Choose a different password of 12+ characters.');
+    }
+    await forSpace(VaultDatabase.spaces[index]).setupMasterPassword(password);
+  }
+
+  Future<(Uint8List, String)> createPortableRecovery(String password) async {
+    if (!await verifyPassword(password)) throw StateError('Invalid password');
+    return PortableRecovery.seal(_sodium, password);
+  }
+
+  // The random code is held by the user. Only authenticated ciphertext is
+  // retained on this installation, scoped to the current credential slot.
+  Future<String> createRecovery(String password) async {
+    if (!await verifyPassword(password)) throw StateError('Invalid password');
+    final slot = await db.credentialSlot();
+    final bytes = _sodium.randombytes.buf(32);
+    final key = _sodium.secureCopy(bytes);
+    try {
+      final sealed = CryptographyService(_sodium).encryptData(utf8.encode(password), key);
+      await _secureStorage.write(key: _slot('recovery_$slot'), value: base64Encode(sealed));
+      return base64UrlEncode(bytes);
+    } finally {
+      key.dispose();
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  Future<void> revokeRecovery() async =>
+      _secureStorage.delete(key: _slot('recovery_${await db.credentialSlot()}'));
+
+  Future<String?> recover(String code) async {
+    final data = await _secureStorage.read(key: _slot('recovery_${await db.credentialSlot()}'));
+    if (data == null) return null;
+    final bytes = base64Url.decode(code.trim());
+    if (bytes.length != 32) return null;
+    final key = _sodium.secureCopy(bytes);
+    bytes.fillRange(0, bytes.length, 0);
+    try {
+      final plain = CryptographyService(_sodium).decryptData(base64Decode(data), key);
+      try {
+        final password = utf8.decode(plain);
+        return await verifyPassword(password) ? password : null;
+      } finally { plain.fillRange(0, plain.length, 0); }
+    } finally { key.dispose(); }
+  }
+
   /// Checks if biometric hardware is available on the device.
   Future<bool> isBiometricsAvailable() async {
-    final canAuthenticateWithBiometrics = await _localAuth.canCheckBiometrics;
-    final canAuthenticate = canAuthenticateWithBiometrics || await _localAuth.isDeviceSupported();
-    return canAuthenticate;
+    if (!primary) return false;
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return await _channel.invokeMethod<bool>('strongBiometrics') ?? false;
+    }
+    return _localAuth.canCheckBiometrics;
   }
 
   Future<bool> isBiometricsEnabled() async {
+    if (!primary) return false;
     final enabled = await _secureStorage.read(key: _keyBiometricsEnabled);
     return enabled == 'true';
   }
@@ -135,13 +206,16 @@ class AuthService {
       await enableBiometrics(password);
       return password;
     }
-    return password != null && await verifyPassword(password) ? password : null;
+    if (password != null && !await verifyPassword(password)) {
+      throw StateError('Biometric credential expired');
+    }
+    return password;
   }
 
   Future<void> disableBiometrics() async {
     await _secureStorage.delete(key: _keyBiometricsEnabled);
     await _secureStorage.delete(key: _keyEncryptedMasterKey);
     await _secureStorage.delete(key: _wrapped);
-    await _channel.invokeMethod<void>('forget');
+    await _channel.invokeMethod<bool>('forget');
   }
 }

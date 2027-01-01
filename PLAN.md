@@ -52,7 +52,9 @@
 - [x] Migrate from sodium_libs to sodium 4.1.5+1 and run the Android round-trip scenario.
 - [ ] Verify against a frozen archive produced by an earlier app build.
 - [ ] Run integration tests, lifecycle checks and upgrade tests with synthetic data before using a live vault.
-- [x] Set candidate version to 3.0.0+7 without changing production application ID.
-- [x] Build the unsigned release APK and Android App Bundle locally.
+- [x] Set candidate version to 3.1.0+8 without changing production application ID.
+- [x] Require signing configuration and isolate integration targets.
+- [ ] Verify folder copy after process death with a persistent picker grant, revoked access, cancellation and a provider with temporary access only.
+- [ ] Test signed candidate upgrade from 3.0.0 using disposable data and the production signing certificate.
 - [ ] Supply existing release signing credentials, verify the certificate and OAuth client, validate the signed bundle.
 - [ ] Review remaining Android permissions and privacy disclosures before publishing.

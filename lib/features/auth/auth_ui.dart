@@ -1,13 +1,18 @@
+import 'portable_recovery.dart';
+import 'package:flutter/services.dart';
+import '../../experience.dart';
 import 'package:flutter/material.dart';
 import 'auth_service.dart';
 
 class AuthScreen extends StatefulWidget {
+  final bool autoPrompt;
   final AuthService authService;
-  final Function(String password) onUnlocked;
+  final Future<void> Function(String, AuthService, int) onUnlocked;
 
   const AuthScreen({
     super.key,
     required this.authService,
+    this.autoPrompt = false,
     required this.onUnlocked,
   });
 
@@ -19,6 +24,10 @@ class _AuthScreenState extends State<AuthScreen> {
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
 
+  int? _intent;
+  bool _visible = false;
+  bool _useRecovery = false;
+  bool _bio = false;
   int _failures = 0;
   DateTime _retryAfter = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -55,32 +64,30 @@ class _AuthScreenState extends State<AuthScreen> {
       _isInit = true;
     });
 
-    if (isSetup) {
-      _tryBiometricUnlock(isAutoPrompt: true);
+    if (isSetup && await widget.authService.isBiometricsEnabled() && mounted) {
+      setState(() => _bio = true);
+      if (widget.autoPrompt && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        await _tryBiometricUnlock();
+      }
     }
   }
 
-  Future<void> _tryBiometricUnlock({bool isAutoPrompt = false}) async {
+  Future<void> _tryBiometricUnlock() async {
+    if (!mounted || _isLoading) return;
+    setState(() { _isLoading = true; _errorMessage = null; });
     try {
       final password = await widget.authService.authenticateWithBiometrics();
       if (mounted && password != null) {
-        widget.onUnlocked(password);
+        await widget.onUnlocked(password, widget.authService, 0);
       }
     } catch (e) {
-      if (!isAutoPrompt && mounted) {
-        final errStr = e.toString().toLowerCase();
-        final isLockout = errStr.contains('lockedout') || errStr.contains('lockout') || errStr.contains('many attempts');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              isLockout
-                  ? 'Too many failed biometric attempts. Please unlock using your Master Password.'
-                  : e.toString().replaceAll('Exception: ', ''),
-            ),
-            backgroundColor: Colors.amber[900],
-          ),
-        );
+      if (mounted) {
+        setState(() => _errorMessage = e is PlatformException
+            ? e.message ?? 'Use your master password.'
+            : 'Unlock with your password and enable biometrics again in Settings.');
       }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -89,8 +96,8 @@ class _AuthScreenState extends State<AuthScreen> {
     final pass = _passwordController.text.trim();
     final confirm = _confirmController.text.trim();
 
-    if (pass.length < 6) {
-      setState(() => _errorMessage = 'Password must be at least 6 characters');
+    if (pass.length < 12) {
+      setState(() => _errorMessage = 'Password must be at least 12 characters');
       return;
     }
     if (pass != confirm) {
@@ -105,7 +112,8 @@ class _AuthScreenState extends State<AuthScreen> {
 
     try {
       await widget.authService.setupMasterPassword(pass);
-      if (mounted) widget.onUnlocked(pass);
+      if (mounted) await widget.onUnlocked(pass, widget.authService, _intent == 0 ? 3 : (_intent ?? 0));
+      if (mounted) setState(() { _isLoading = false; _isVaultSetup = true; });
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -115,7 +123,7 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  Future<void> _handleUnlock() async {
+  Future<void> _handleUnlock({bool portable = false}) async {
     if (_isLoading) return;
     if (DateTime.now().isBefore(_retryAfter)) {
       setState(() => _errorMessage = 'Please wait 30 seconds before trying again.');
@@ -128,9 +136,23 @@ class _AuthScreenState extends State<AuthScreen> {
       _errorMessage = null;
     });
 
-    final bool isValid;
+    AuthService? selected;
+    String? recovered;
     try {
-      isValid = await widget.authService.verifyPassword(pass);
+      if (portable) {
+        recovered = await PortableRecovery.pick(context, null);
+        if (!mounted) return;
+        if (recovered == null) {
+          setState(() => _isLoading = false);
+          return;
+        }
+        selected = await widget.authService.match(recovered);
+      } else if (_useRecovery) {
+        try { recovered = await widget.authService.recover(pass); } on Exception { recovered = null; }
+        if (recovered != null) selected = widget.authService;
+      } else {
+        selected = await widget.authService.match(pass);
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -139,15 +161,22 @@ class _AuthScreenState extends State<AuthScreen> {
       });
       return;
     }
-    if (isValid) {
-      if (mounted) widget.onUnlocked(pass);
+    if (selected != null) {
+      try {
+        if (mounted) await widget.onUnlocked(recovered ?? pass, selected, 0);
+      } catch (e) {
+        if (mounted) setState(() => _errorMessage = friendly(e));
+      } finally {
+        if (mounted) setState(() => _isLoading = false);
+      }
     } else {
       if (!mounted) return;
       _failures++;
       if (_failures >= 5) _retryAfter = DateTime.now().add(const Duration(seconds: 30));
       setState(() {
         _isLoading = false;
-        _errorMessage = 'Incorrect Master Password';
+        _errorMessage = portable ? 'This recovery file does not match a current vault.'
+              : _useRecovery ? 'Invalid recovery key for this device' : 'Incorrect master password';
       });
     }
   }
@@ -168,14 +197,38 @@ class _AuthScreenState extends State<AuthScreen> {
     }
     if (!_isInit) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))),
+        body: Center(child: CircularProgressIndicator()),
       );
     }
 
+    if (!_isVaultSetup && _intent == null) {
+      return Scaffold(body: SafeArea(child: Center(child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24), child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420), child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Image.asset('assets/icon/app_icon.png', height: 78),
+              const SizedBox(height: 20),
+              Text('VeilVault', textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineMedium),
+              const SizedBox(height: 8),
+              const Text('Private files, protected on your device.', textAlign: TextAlign.center),
+          const SizedBox(height: 12),
+          const Text('After setup, save your recovery file and code separately, then make an encrypted backup. See Settings → Setup checklist.',
+              textAlign: TextAlign.center),
+          const SizedBox(height: 24),
+              FilledButton.icon(onPressed: () => setState(() => _intent = 0), icon: const Icon(Icons.add), label: const Text('Create new vault')),
+              OutlinedButton.icon(onPressed: () => setState(() => _intent = 1), icon: const Icon(Icons.cloud_download_outlined), label: const Text('Restore from Google Drive')),
+              OutlinedButton.icon(onPressed: () => setState(() => _intent = 2), icon: const Icon(Icons.folder_open), label: const Text('Restore from file')),
+
+          ]))))));
+    }
     return Scaffold(
-      body: Padding(
-        padding: const EdgeInsets.all(24.0),
-        child: Center(
+      appBar: _isVaultSetup ? null : AppBar(leading: BackButton(onPressed: () => setState(() {
+        _intent = null; _passwordController.clear(); _confirmController.clear(); _errorMessage = null;
+      }))),
+      body: SafeArea(child: Center(child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
           child: SingleChildScrollView(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -191,31 +244,34 @@ class _AuthScreenState extends State<AuthScreen> {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  _isVaultSetup ? 'Unlock VeilVault' : 'Set Master Password',
-                  style: const TextStyle(
+                  _isVaultSetup ? 'Unlock VeilVault' : 'Set master password',
+                  style: TextStyle(
                     fontSize: 24,
                     fontWeight: FontWeight.bold,
-                    color: Colors.white,
+                    color: Theme.of(context).colorScheme.onSurface,
                   ),
                 ),
                 const SizedBox(height: 8),
                 Text(
                   _isVaultSetup
-                      ? 'Enter your master password to access your encrypted files'
-                      : 'Use your original password to recover an existing backup. For a new vault, choose a long, unique passphrase. Lost passwords cannot be reset.',
+                  ? (_useRecovery ? 'Use this device’s key here and again as the current password in Settings to change your password.' : 'Enter your master password')
+                  : _intent == 0 ? 'Use at least 12 characters. Without a password or a previously saved recovery key you cannot unlock your files.'
+                  : 'First set a password for this new vault. Then choose your backup and use its original password or portable recovery file and code.',
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white60),
+                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                 ),
                 const SizedBox(height: 32),
                 TextField(
                   controller: _passwordController,
                   enableSuggestions: false,
                   autocorrect: false,
-                  obscureText: true,
+                  obscureText: !_visible,
                   decoration: InputDecoration(
-                    labelText: 'Master Password',
-                    focusedBorder: const OutlineInputBorder(
-                      borderSide: BorderSide(color: Color(0xFFFFD700)),
+                    labelText: _useRecovery ? 'Recovery key' : 'Master password',
+                  suffixIcon: IconButton(tooltip: 'Show or hide', icon: Icon(_visible ? Icons.visibility_off : Icons.visibility),
+                    onPressed: () => setState(() => _visible = !_visible)),
+                    focusedBorder: OutlineInputBorder(
+                      borderSide: BorderSide(color: Theme.of(context).colorScheme.primary),
                     ),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(12),
@@ -225,17 +281,23 @@ class _AuthScreenState extends State<AuthScreen> {
                 if (!_isVaultSetup) ...[
                   ValueListenableBuilder<TextEditingValue>(
                     valueListenable: _passwordController,
-                    builder: (_, value, child) => Text(value.text.trim().length < 12
-                        ? 'Aim for at least 12 characters' : 'Use a unique passphrase'),
+                    builder: (_, value, child) {
+                    final pass = value.text.trim();
+                    final score = pass.length < 12 ? 0.25 : pass.split('').toSet().length < 6 ? 0.4 : pass.length < 18 ? 0.7 : 1.0;
+                    return Column(children: [
+                      LinearProgressIndicator(value: pass.isEmpty ? 0 : score),
+                      Text(score < .5 ? 'Use 12+ characters with more variety' : score < 1 ? 'Try a longer passphrase' : 'Long passphrase • keep it unique'),
+                    ]);
+                  },
                   ),
                   const SizedBox(height: 16),
                   TextField(
                     controller: _confirmController,
                     obscureText: true,
                     decoration: InputDecoration(
-                      labelText: 'Confirm Master Password',
-                      focusedBorder: const OutlineInputBorder(
-                        borderSide: BorderSide(color: Color(0xFFFFD700)),
+                      labelText: 'Confirm master password',
+                      focusedBorder: OutlineInputBorder(
+                        borderSide: BorderSide(color: Theme.of(context).colorScheme.primary),
                       ),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(12),
@@ -247,7 +309,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   const SizedBox(height: 12),
                   Text(
                     _errorMessage!,
-                    style: const TextStyle(color: Colors.redAccent),
+                    style: TextStyle(color: Theme.of(context).colorScheme.error),
                   ),
                 ],
                 const SizedBox(height: 24),
@@ -267,21 +329,28 @@ class _AuthScreenState extends State<AuthScreen> {
                           width: 20,
                           child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
                         )
-                      : Text(_isVaultSetup ? 'Unlock Vault' : 'Initialize Vault'),
+                      : Text(_isVaultSetup ? 'Unlock vault' : _intent == 0 ? 'Create my vault' : 'Continue to restore'),
                 ),
-                if (_isVaultSetup) ...[
+                if (_isVaultSetup) TextButton(onPressed: _isLoading ? null : () => setState(() {
+                _useRecovery = !_useRecovery; _visible = false; _errorMessage = null; _passwordController.clear();
+              }), child: Text(_useRecovery ? 'Use password' : 'Use device recovery key')),
+              if (_isVaultSetup) TextButton(
+                  onPressed: _isLoading ? null : () => _handleUnlock(portable: true),
+                  child: const Text('Use recovery file'),
+                ),
+                if (_isVaultSetup && _bio) ...[
                   const SizedBox(height: 16),
-                  IconButton(
-                    icon: const Icon(Icons.fingerprint, size: 36, color: Color(0xFFFFD700)),
-                    onPressed: () => _tryBiometricUnlock(isAutoPrompt: false),
-                    tooltip: 'Unlock with Biometrics',
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.fingerprint),
+                    onPressed: _isLoading ? null : _tryBiometricUnlock,
+                    label: const Text('Unlock with biometrics'),
                   ),
                 ],
               ],
             ),
           ),
         ),
-      ),
+      ))),
     );
   }
 }

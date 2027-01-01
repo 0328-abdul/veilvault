@@ -1,7 +1,13 @@
-import 'dart:async';
+import 'dart:typed_data';
+import 'document_reader.dart';
+import 'import_checkpoint.dart';
+import 'encrypted_share.dart';
+import 'library_summary.dart';
+import 'library_tools.dart';
+import '../../experience.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
+
+import 'import_dialog.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
@@ -42,6 +48,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   String _sort = 'Recent';
   bool _compact = false;
   List<VaultFolder> _folders = [];
+  Map<int, int> _folderStyles = {};
+  final List<int> _recentIds = [];
   List<VaultFile> _files = [];
   bool _favorites = false;
   bool _list = false;
@@ -57,7 +65,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   bool _isSearching = false;
   bool _isSelectionMode = false;
 
-  static const _securityChannel = MethodChannel('com.example.veilvault/security');
+
 
   VaultFolder? get _currentFolder => _folderBreadcrumbs.isNotEmpty ? _folderBreadcrumbs.last : null;
 
@@ -66,6 +74,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     super.initState();
     _loadPreferences();
     _initSharingIntent();
+    _refreshPending(afterUnlock: true);
   }
 
   void _initSharingIntent() {
@@ -98,33 +107,10 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
       ],
     ));
     if (!mounted || confirmed != true) return;
-    setState(() => _isLoading = true);
-
-    try {
-      for (var sharedFile in mediaFiles) {
-        if (!mounted) return;
-        final file = File(sharedFile.path);
-        if (!p.isAbsolute(file.path) || !await file.exists() || await file.length() <= 0 ||
-            !['.jpg','.jpeg','.png','.gif','.webp','.heic','.bmp','.mp4','.mov','.avi','.mkv','.webm','.3gp','.m4v'].contains(p.extension(file.path).toLowerCase())) {
-          throw const FormatException('Unsupported shared media');
-        }
-        await widget.vaultService.encryptAndStoreFile(
-          inputFile: file,
-          password: widget.masterPassword,
-
-          folderId: _currentFolder?.id,
-        );
-      }
-      await loadFiles();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error importing shared media: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
+    await showDialog<void>(context: context, barrierDismissible: false,
+      builder: (_) => TransferDialog(service: widget.vaultService, password: widget.masterPassword,
+          shared: mediaFiles.map((item) => item.path).toList(), parentId: _currentFolder?.id));
+    await loadFiles();
   }
 
 
@@ -139,55 +125,110 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     await loadFiles();
   }
 
-  Future<void> loadFiles({bool more = false}) async {
-    if (!mounted) return;
-    final request = ++_request;
-    final gallery = widget.vaultService.gallery;
+  int _revision = 0;
+  int? _sortFolder;
+  String _sortKey(int? id) => id == null ? 'sort' : 'sort_$id';
 
-    if (!more) setState(() => _isLoading = true);
-    try {
-      final id = _currentFolder?.id;
-      final global = _isSearching || _favorites || _duplicates;
-      final folders = global ? <VaultFolder>[] : await widget.vaultService.getFolders(parentId: id);
-      if (!mounted || request != _request) return;
-      final files = _duplicates
-          ? await gallery.duplicates(widget.masterPassword, () => !mounted || request != _request)
-          : await gallery.page(folder: id, global: global, favorites: _favorites,
-              query: _searchQuery, sort: _sort,
-              after: more ? _files.lastOrNull : null,
-              category: switch (_mediaFilter) {
-                VaultMediaTypeFilter.photos => VaultFileCategory.image,
-                VaultMediaTypeFilter.videos => VaultFileCategory.video,
-                VaultMediaTypeFilter.documents => VaultFileCategory.document,
-                VaultMediaTypeFilter.audio => VaultFileCategory.audio,
-                _ => null,
-              },
-              limit: _limit + 1);
-      if (!mounted || request != _request) return;
-      setState(() {
-        _more = !_duplicates && files.length > _limit;
-        _folders = folders;
-        _files = [if (more) ..._files, ...(_more ? files.take(_limit) : files)];
-        if (!more) {
-          _selectedIds.clear();
-          _isSelectionMode = false;
+  bool get _global => _favorites || (_isSearching && _searchQuery.isNotEmpty);
+
+  Future<List<VaultFile>> _page(VaultFile? after, int limit) =>
+      widget.vaultService.gallery.page(
+        folder: _currentFolder?.id, global: _global,
+        favorites: _favorites, query: _searchQuery, sort: _sort,
+        after: after, limit: limit,
+        category: switch (_mediaFilter) {
+          VaultMediaTypeFilter.photos => VaultFileCategory.image,
+          VaultMediaTypeFilter.videos => VaultFileCategory.video,
+          VaultMediaTypeFilter.documents => VaultFileCategory.document,
+          VaultMediaTypeFilter.audio => VaultFileCategory.audio,
+          _ => null,
+        },
+      );
+
+  String? _listingError;
+
+  Future<void> loadFiles({bool more = false}) async {
+    if (!mounted || (more && (_isLoading || !_more))) return;
+    final request = ++_request;
+    bool current() => mounted && request == _request;
+    final gallery = widget.vaultService.gallery;
+    final id = _currentFolder?.id;
+    final showFolders = !_global && !_duplicates;
+    if (!more && showFolders && id == null) _revision++;
+    setState(() {
+      if (!more) _isLoading = true;
+      _listingError = null;
+    });
+
+    var folders = more ? _folders : <VaultFolder>[];
+    var styles = more ? _folderStyles : <int, int>{};
+    String? problem;
+    if (!more && showFolders) {
+      try {
+        folders = await widget.vaultService.getFolders(parentId: id);
+      } catch (_) {
+        problem = 'Could not load folders.';
+      }
+      if (!current()) return;
+      if (folders.isNotEmpty) {
+        // A missing appearance preference must never hide a folder.
+        try {
+          styles = await gallery.folderStyles(id);
+        } catch (_) {
+          styles = <int, int>{};
         }
-      });
-    } catch (error) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not load library. $error')));
-    } finally {
-      if (mounted && request == _request) setState(() => _isLoading = false);
+        if (!current()) return;
+      }
     }
+
+    if (!more && id != _sortFolder) {
+      final order = await gallery.preference(_sortKey(id), 'Recent')
+          .catchError((Object _) => 'Recent');
+      if (!current()) return;
+      _sort = order;
+      _sortFolder = id;
+    }
+    var files = <VaultFile>[];
+    try {
+      files = _duplicates
+          ? await gallery.duplicates(widget.masterPassword, () => !current())
+          : await _page(more ? _files.lastOrNull : null, _limit + 1);
+    } catch (_) {
+      problem = problem == null ? 'Could not load files.' : 'Could not load this folder.';
+    }
+    if (!current()) return;
+    setState(() {
+      _folders = folders;
+      _folderStyles = styles;
+      _more = !_duplicates && files.length > _limit;
+      _files = [if (more) ..._files, ...(_more ? files.take(_limit) : files)];
+      _listingError = problem;
+      _isLoading = false;
+      if (!more) {
+        _selectedIds.clear();
+        _isSelectionMode = false;
+      }
+    });
   }
 
   Future<void> _details(VaultFile file) async {
     final gallery = widget.vaultService.gallery;
     final history = await gallery.history(file);
+    final tags = await gallery.preference('tags_${file.id}', '');
     if (!mounted) return;
     await showModalBottomSheet<void>(context: context, showDragHandle: true,
       builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [
         ListTile(title: Text(file.originalName), subtitle: Text(
           '${file.category.name} • ${file.size} encrypted bytes\nImported ${file.createdAt.toLocal()}')),
+        ListTile(leading: const Icon(Icons.label_outline), title: const Text('File tags'),
+          subtitle: Text(tags.isEmpty ? 'Add tags' : tags),
+          onTap: () async {
+            Navigator.pop(ctx);
+            final updated = await editFileTags(context, tags);
+            if (!mounted || updated == null) return;
+            await gallery.save('tags_${file.id}', updated);
+            if (_isSearching && mounted) await loadFiles();
+          }),
         ListTile(leading: Icon(file.favorite ? Icons.star : Icons.star_border),
           title: Text(file.favorite ? 'Remove from favorites' : 'Add to favorites'),
           onTap: () async {
@@ -227,29 +268,29 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.create_new_folder_outlined, color: Color(0xFFFFD700)),
-            SizedBox(width: 10),
-            Text('Create New Folder'),
+            Icon(Icons.create_new_folder_outlined, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 10),
+            const Text('Create New Folder'),
           ],
         ),
         content: TextField(
           controller: controller,
           autofocus: true,
-          style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+          decoration: InputDecoration(
             hintText: 'Folder Name (e.g. Documents)',
-            hintStyle: TextStyle(color: Colors.white38),
-            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFFFFD700))),
+            hintStyle: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
+            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Theme.of(context).colorScheme.primary)),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFFD700), foregroundColor: Colors.black),
@@ -285,21 +326,21 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Rename Folder'),
         content: TextField(
           controller: controller,
           autofocus: true,
-          style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(
-            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFFFFD700))),
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+          decoration: InputDecoration(
+            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Theme.of(context).colorScheme.primary)),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFFD700), foregroundColor: Colors.black),
@@ -329,20 +370,20 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: Text('Delete "${folder.name}"?'),
-        content: const Text(
+        content: Text(
           'This folder and all encrypted files inside it will be moved to Recycle Bin.',
-          style: TextStyle(color: Colors.white70),
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Delete'),
           ),
@@ -353,18 +394,21 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     if (confirm == true && folder.id != null) {
       await widget.vaultService.deleteFolder(folder.id!);
       await loadFiles();
+      if (mounted) _undo(() => widget.vaultService.restoreFolderFromTrash(folder));
     }
   }
 
-  Future<String?> _showImportModeDialog(String title) {
-    return showDialog<String>(
+  Future<(String, bool, bool)?> _showImportModeDialog(String title, bool folder) {
+    var includeHidden = false;
+    var autoResume = false;
+    return showDialog<(String, bool, bool)>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: Row(
           children: [
-            const Icon(Icons.drive_file_move_outlined, color: Color(0xFFFFD700)),
+            Icon(Icons.drive_file_move_outlined, color: Theme.of(context).colorScheme.primary),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
@@ -379,10 +423,24 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Copy keeps originals. Move requests deletion only after encryption. If deletion is unavailable or cancelled, the original remains.',
-                style: TextStyle(color: Colors.white70),
+              Text(
+                'Copy keeps originals. Move requests deletion after verification. If deletion is unavailable or cancelled, originals remain.',
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
+              if (folder) StatefulBuilder(builder: (_, refresh) => CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: includeHidden,
+                onChanged: (value) => refresh(() => includeHidden = value ?? false),
+                title: const Text('Include hidden files and folders'),
+                subtitle: const Text('Subfolders and empty folders are preserved.'),
+              )),
+              if (folder) StatefulBuilder(builder: (_, refresh) => CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: autoResume,
+                onChanged: (value) => refresh(() => autoResume = value ?? false),
+                title: const Text('Resume copy after vault unlock'),
+                subtitle: const Text('Allow read access to this folder for up to 24 hours of automatic copy resumption, including after restart. New files may be copied. Cancel or dismiss to stop. Moves require confirmation.'),
+              )),
               const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
@@ -395,22 +453,22 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     padding: const EdgeInsets.symmetric(vertical: 12),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   ),
-                  onPressed: () => Navigator.pop(ctx, 'copy'),
+                  onPressed: () => Navigator.pop(ctx, ('copy', includeHidden, autoResume)),
                 ),
               ),
               const SizedBox(height: 10),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton.icon(
-                  icon: const Icon(Icons.drive_file_move, color: Colors.white),
+                  icon: Icon(Icons.drive_file_move, color: Theme.of(context).colorScheme.onError),
                   label: const Text('Move to Vault'),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.redAccent,
-                    foregroundColor: Colors.white,
+                    backgroundColor: Theme.of(context).colorScheme.error,
+                    foregroundColor: Theme.of(context).colorScheme.onError,
                     padding: const EdgeInsets.symmetric(vertical: 12),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   ),
-                  onPressed: () => Navigator.pop(ctx, 'move'),
+                  onPressed: () => Navigator.pop(ctx, ('move', includeHidden, false)),
                 ),
               ),
             ],
@@ -423,7 +481,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
   void _showImportOptionsModal() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF1E1E1E),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -436,18 +494,18 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
               width: 40,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.white30,
+                color: Theme.of(context).colorScheme.outline,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
             const SizedBox(height: 16),
-            const Text(
+            Text(
               'Add to Vault',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFFFFD700)),
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.primary),
             ),
             const SizedBox(height: 16),
             ListTile(
-              leading: const Icon(Icons.create_new_folder_outlined, color: Color(0xFFFFD700)),
+              leading: Icon(Icons.create_new_folder_outlined, color: Theme.of(context).colorScheme.primary),
               title: const Text('Create New Folder'),
               subtitle: const Text('Create an empty folder inside Vault'),
               onTap: () {
@@ -456,7 +514,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
               },
             ),
             ListTile(
-              leading: const Icon(Icons.insert_drive_file_outlined, color: Color(0xFFFFD700)),
+              leading: Icon(Icons.insert_drive_file_outlined, color: Theme.of(context).colorScheme.primary),
               title: const Text('Select Files (Photos, Videos, Audio, Docs)'),
               subtitle: const Text('Pick any document, audio or media file'),
               onTap: () {
@@ -465,7 +523,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
               },
             ),
             ListTile(
-              leading: const Icon(Icons.folder_zip_outlined, color: Color(0xFFFFD700)),
+              leading: Icon(Icons.folder_zip_outlined, color: Theme.of(context).colorScheme.primary),
               title: const Text('Import Entire Folder from Phone'),
               subtitle: const Text('Encrypt a folder and create matching Vault Folder'),
               onTap: () {
@@ -480,318 +538,89 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     );
   }
 
-  Future<void> _importFolder() async {
-    final mode = await _showImportModeDialog('Import Entire Folder');
-    if (mode == null) return;
+  Map<String, dynamic>? _pendingImport;
 
-    final secSettings = widget.vaultService.securitySettingsService;
-    if (secSettings != null) secSettings.isIntentionalBackground = true;
-
-    Map<String, dynamic> nativeResult = {};
-    List<Map<String, dynamic>> folderFiles = [];
-    try {
-      final Map<dynamic, dynamic>? res = await _securityChannel.invokeMethod('pickFolderAndListFiles');
-      if (res != null) {
-        nativeResult = Map<String, dynamic>.from(res);
-        final filesList = nativeResult['files'] as List<dynamic>?;
-        if (filesList != null) {
-          folderFiles = filesList.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-        }
-      }
-    } catch (_) {}
-
-    try {
-    if (folderFiles.isEmpty) {
-      final selectedDirectory = await FilePicker.platform.getDirectoryPath();
-      if (selectedDirectory != null) {
-        try {
-          final Map<dynamic, dynamic>? fallbackRes = await _securityChannel.invokeMethod('listFilesInFolder', {
-            'folderPath': selectedDirectory,
-          });
-          if (fallbackRes != null) {
-            nativeResult = Map<String, dynamic>.from(fallbackRes);
-            final filesList = nativeResult['files'] as List<dynamic>?;
-            if (filesList != null) {
-              folderFiles = filesList.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-            }
-          }
-        } catch (_) {}
-      }
-    }
-
-    } finally {
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
-    }
+  Future<void> _refreshPending({bool afterUnlock = false}) async {
+    final task = await ImportCheckpoint.pending(widget.vaultService.backups.repo);
     if (!mounted) return;
-
-    final List<File> validFiles = [];
-    final names = <String>[];
-    final List<String?> contentUris = [];
-
-    if (folderFiles.isNotEmpty) {
-      for (var item in folderFiles) {
-        final path = item['path'] as String?;
-        if (path != null) {
-          validFiles.add(File(path));
-          names.add(p.basename(item['name'] as String? ?? path));
-          contentUris.add(item['contentUri'] as String? ?? item['path'] as String?);
-        }
-      }
-    }
-
-    if (validFiles.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No files found in the selected folder.')),
-        );
-      }
+    setState(() => _pendingImport = task);
+    if (!afterUnlock || task == null || task['autoResume'] != true ||
+        task['folder'] != true || task['move'] != false ||
+        widget.pendingSharedMedia?.isNotEmpty == true) {
       return;
     }
-
-    String importedFolderName = nativeResult['folderName'] as String? ?? 'Imported Folder';
-    if (importedFolderName.isEmpty || importedFolderName == 'document' || importedFolderName == '/') {
-      if (validFiles.isNotEmpty) {
-        final firstPath = validFiles.first.path;
-        if (!firstPath.startsWith('content:')) {
-          importedFolderName = p.basename(p.dirname(firstPath));
-        }
-      }
+    try {
+      if (await platform.invokeMethod<bool>('canResumeCopy', {'prefix': "${widget.vaultService.backups.repo.database.space}/${task['prefix']}"}) != true) return;
+    } catch (_) { return; }
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
     }
-    if (importedFolderName.isEmpty || importedFolderName == 'document' || importedFolderName == '/') {
-      importedFolderName = 'Imported Folder';
+    await showDialog<void>(context: context, barrierDismissible: false,
+      builder: (_) => TransferDialog(service: widget.vaultService, password: widget.masterPassword,
+        autoResuming: true, resumeOnUnlock: true, folder: true, includeHidden: task['hidden'] as bool,
+        parentId: task['parent'] as int?, resumePrefix: task['prefix'] as String));
+    if (mounted) await _refreshPending();
+    if (mounted) await loadFiles();
+  }
+
+  Future<void> _resumeImport() async {
+    final task = _pendingImport!;
+    final move = task['move'] as bool;
+    final folder = task['folder'] as bool;
+    if (!await ask(context, move ? 'Resume move?' : 'Resume copy?',
+        'Select the same ${folder ? "folder" : "files in the same order"}. '
+        'Completed copies will be skipped. The original vault destination will be used. '
+        '${move ? "Newly copied originals will be removed after verification." : "Originals will stay in place."}',
+        'Choose again') || !mounted) {
+      return;
     }
+    await showDialog<void>(context: context, barrierDismissible: false,
+        builder: (_) => TransferDialog(service: widget.vaultService, password: widget.masterPassword,
+            folder: folder, includeHidden: task['hidden'] as bool, move: move,
+            parentId: task['parent'] as int?, resumePrefix: task['prefix'] as String));
+    if (mounted) await _refreshPending();
+    if (mounted) await loadFiles();
+  }
 
-    final createdVaultFolder = await widget.vaultService.createFolder(importedFolderName, parentId: _currentFolder?.id);
+  Future<void> _importFolder() => _pickItems(true);
+  Future<void> _importFiles() => _pickItems(false);
 
-    int currentProgress = 0;
-    final isMoveMode = mode == 'move';
+  Future<void> _pickItems(bool folder) async {
+    final mode = await _showImportModeDialog(folder ? 'Import entire folder' : 'Import files', folder);
+    if (mode == null || !mounted) return;
+    await showDialog<void>(context: context, barrierDismissible: false,
+      builder: (_) => TransferDialog(service: widget.vaultService, password: widget.masterPassword,
+          resumeOnUnlock: mode.$3, folder: folder, includeHidden: mode.$2, move: mode.$1 == 'move', parentId: _currentFolder?.id));
+    if (mounted) await _refreshPending();
+    if (mounted) await loadFiles();
+  }
 
-    final progressStream = StreamController<double>();
-
+  Future<void> _showRecentFiles() async {
+    final files = await widget.vaultService.gallery.recent(List.of(_recentIds));
     if (!mounted) return;
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Row(
-          children: [
-            const Icon(Icons.folder_zip, color: Color(0xFFFFD700)),
-            const SizedBox(width: 10),
-            Expanded(child: Text('Encrypting Into "$importedFolderName"...', overflow: TextOverflow.ellipsis)),
-          ],
-        ),
-        content: StreamBuilder<double>(
-          stream: progressStream.stream,
-          initialData: 0.0,
-          builder: (context, snapshot) {
-            final progress = snapshot.data ?? 0.0;
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                LinearProgressIndicator(
-                  value: progress,
-                  color: const Color(0xFFFFD700),
-                  backgroundColor: Colors.white12,
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Encrypting $currentProgress of ${validFiles.length} file(s)...',
-                  style: const TextStyle(color: Colors.white70),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-
-    int retained = 0, failed = 0;
-    Directory? staging;
-    try {
-      final tempDir = staging = await widget.vaultService.createImportDirectory();
-      for (int i = 0; i < validFiles.length; i++) {
-        if (!mounted) break;
-        try {
-        var fileToEncrypt = validFiles[i];
-        final uri = i < contentUris.length ? contentUris[i] : null;
-
-
-        if (fileToEncrypt.path.startsWith('content://')) {
-          final fileName = names[i];
-          if (fileName.isEmpty || fileName == '.' || fileName == '..') throw const FormatException();
-          final subdir = await tempDir.createTemp();
-          final tempFile = File(p.join(subdir.path, fileName));
-          final copied = await _securityChannel.invokeMethod('copyContentUriToTemp', {
-            'uri': fileToEncrypt.path,
-            'destPath': tempFile.path,
-          });
-          if (copied == true && await tempFile.exists()) {
-            fileToEncrypt = tempFile;
-          }
-        }
-
-        await Future.delayed(const Duration(milliseconds: 10));
-
-        await widget.vaultService.encryptAndStoreFile(
-          inputFile: fileToEncrypt,
-          password: widget.masterPassword,
-          deleteOriginal: isMoveMode,
-          onOriginalRetained: () => retained++,
-          contentUri: uri,
-          folderId: createdVaultFolder.id,
-        );
-
-        } catch (_) {
-          failed++;
-        }
-        currentProgress++;
-        progressStream.add(currentProgress / validFiles.length);
-      }
-    } finally {
-      if (staging != null && await staging.exists()) await staging.delete(recursive: true);
-      progressStream.close();
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-    }
-
-    await loadFiles();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Imported ${currentProgress - failed} • Failed $failed • Originals retained after Move $retained')),
-      );
-    }
+    final file = await pickRecentFile(context, files, _recentIds.clear);
+    if (file != null && mounted) _viewFile(file, recent: files);
   }
 
-  Future<void> _importFiles() async {
-    final mode = await _showImportModeDialog('Import Mode');
-    if (mode == null) return;
-
-    final secSettings = widget.vaultService.securitySettingsService;
-    if (secSettings != null) secSettings.isIntentionalBackground = true;
-
-    try {
-      final result = await FilePicker.platform.pickFiles(
-        allowMultiple: true,
-        type: FileType.any,
-      );
-
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
-
-      if (result != null && result.files.isNotEmpty) {
-        final totalFiles = result.files.length;
-        final isMoveMode = mode == 'move';
-        int currentProgress = 0, retained = 0, failed = 0;
-
-        final progressStream = StreamController<double>();
-
-        if (!mounted) return;
-
-        showDialog(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => AlertDialog(
-            backgroundColor: const Color(0xFF1E1E1E),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: const Row(
-              children: [
-                Icon(Icons.lock, color: Color(0xFFFFD700)),
-                SizedBox(width: 10),
-                Text('Encrypting Files...'),
-              ],
-            ),
-            content: StreamBuilder<double>(
-              stream: progressStream.stream,
-              initialData: 0.0,
-              builder: (context, snapshot) {
-                final progress = snapshot.data ?? 0.0;
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    LinearProgressIndicator(
-                      value: progress,
-                      color: const Color(0xFFFFD700),
-                      backgroundColor: Colors.white12,
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Encrypting $currentProgress of $totalFiles file(s)...',
-                      style: const TextStyle(color: Colors.white70),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        );
-
-        try {
-          for (PlatformFile platformFile in result.files) {
-            if (!mounted) break;
-            try {
-              if (platformFile.path == null) throw const FormatException();
-              final file = File(platformFile.path!);
-
-              await Future.delayed(const Duration(milliseconds: 10));
-
-              await widget.vaultService.encryptAndStoreFile(
-                inputFile: file,
-                password: widget.masterPassword,
-                deleteOriginal: isMoveMode,
-                onOriginalRetained: () => retained++,
-                contentUri: platformFile.identifier,
-                folderId: _currentFolder?.id,
-              );
-
-            } catch (_) {
-              failed++;
-            }
-            currentProgress++;
-            progressStream.add(currentProgress / totalFiles);
-          }
-        } finally {
-          progressStream.close();
-          if (mounted) Navigator.of(context, rootNavigator: true).pop();
-        }
-
-        await loadFiles();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Encrypted ${currentProgress - failed} • Failed $failed • Originals retained after Move $retained')),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        final errStr = e.toString().toLowerCase();
-        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('errno = 28');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              isDiskFull
-                  ? 'Insufficient phone storage space to encrypt files. Please free up device space.'
-                  : 'Error importing files: $e',
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
-    }
-  }
-
-  void _viewFile(VaultFile vaultFile) async {
+  void _viewFile(VaultFile vaultFile, {List<VaultFile>? recent}) async {
     if (_isSelectionMode) {
       _toggleSelection(vaultFile.id);
       return;
     }
 
-    final filtered = _filteredFiles;
+    final filtered = recent ?? _filteredFiles;
     final initialIndex = filtered.indexOf(vaultFile);
 
     await Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => FileViewerScreen(
+        refresh: () => loadFiles(),
+        onViewed: (file) {
+          if (!mounted || file.id == null) return;
+          _recentIds.remove(file.id);
+          _recentIds.insert(0, file.id!);
+          if (_recentIds.length > 30) _recentIds.removeLast();
+        },
         files: filtered,
         initialIndex: initialIndex >= 0 ? initialIndex : 0,
         vaultService: widget.vaultService,
@@ -814,125 +643,142 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
     });
   }
 
-  void _toggleSelectAll() {
-    setState(() {
-      final filtered = _filteredFiles;
-      final areAllFilteredSelected = filtered.isNotEmpty && filtered.every((file) => file.id != null && _selectedIds.contains(file.id));
-
-      if (areAllFilteredSelected) {
-        for (var file in filtered) {
-          if (file.id != null) _selectedIds.remove(file.id!);
+  Future<void> _toggleSelectAll() async {
+    if (_filteredFiles.every((f) => _selectedIds.contains(f.id))) {
+      setState(() { _selectedIds.clear(); _isSelectionMode = false; });
+      return;
+    }
+    if (_more) {
+      final all = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const Text('Select files'),
+        content: const Text('Select the files already shown or include all remaining matches?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text('Shown (${_files.length})')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('All matches')),
+        ],
+      ));
+      if (!mounted || all == null) return;
+      if (all) {
+        final request = ++_request;
+        final selected = [..._files];
+        setState(() => _isLoading = true);
+        try {
+          while (mounted && _isSelectionMode && request == _request) {
+            final page = await _page(selected.lastOrNull, 300);
+            if (page.isEmpty) break;
+            selected.addAll(page);
+            if (page.length < 300) break;
+          }
+          if (!mounted || !_isSelectionMode || request != _request) return;
+          _files = selected;
+          _more = false;
+        } catch (error) {
+          if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(friendly(error))));
+          return;
+        } finally {
+          if (mounted && request == _request) setState(() => _isLoading = false);
         }
-        if (_selectedIds.isEmpty) _isSelectionMode = false;
-      } else {
-        for (var file in filtered) {
-          if (file.id != null) _selectedIds.add(file.id!);
-        }
-        _isSelectionMode = true;
       }
+    }
+    setState(() {
+      _selectedIds.addAll(_filteredFiles.map((f) => f.id).whereType<int>());
+      _isSelectionMode = _selectedIds.isNotEmpty;
     });
   }
 
   Future<void> _moveSelectedToFolder() async {
-    final allFolders = await widget.vaultService.getFolders(parentId: null);
-    if (!mounted) return;
-
-    final chosenFolder = await showDialog<VaultFolder?>(
+    final root = VaultFolder(name: 'Vault', createdAt: DateTime.now());
+    final trail = [root];
+    var children = widget.vaultService.getFolders();
+    final chosenFolder = await showDialog<VaultFolder>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Move to Folder'),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.folder_outlined, color: Colors.white70),
-                title: const Text('Root Vault (No Folder)'),
-                onTap: () => Navigator.pop(ctx, VaultFolder(name: 'Root', createdAt: DateTime.now())),
-              ),
-              ...allFolders.map((f) => ListTile(
-                    leading: const Icon(Icons.folder, color: Color(0xFFFFD700)),
-                    title: Text(f.name),
-                    onTap: () => Navigator.pop(ctx, f),
-                  )),
-            ],
+      builder: (ctx) => StatefulBuilder(builder: (ctx, refresh) {
+        void navigate(VaultFolder? folder) {
+          refresh(() {
+            if (folder == null) {
+              trail.removeLast();
+            } else {
+              trail.add(folder);
+            }
+            children = widget.vaultService.getFolders(parentId: trail.last.id);
+          });
+        }
+
+        return AlertDialog(
+          title: Text('Move to ${trail.last.name}', maxLines: 2, overflow: TextOverflow.ellipsis),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 320,
+            child: FutureBuilder<List<VaultFolder>>(
+              future: children,
+              builder: (_, snapshot) {
+                if (snapshot.hasError) return const Text('Could not load folders.');
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                final items = snapshot.data!;
+                return ListView.builder(itemCount: items.length + 1, itemBuilder: (_, i) {
+                  if (i == 0) {
+                    return trail.length == 1
+                        ? const ListTile(title: Text('Vault root'))
+                        : ListTile(leading: const Icon(Icons.arrow_upward),
+                            title: Text(trail[trail.length - 2].name), onTap: () => navigate(null));
+                  }
+                  final item = items[i - 1];
+                  return ListTile(leading: const Icon(Icons.folder_outlined), title: Text(item.name),
+                      trailing: const Icon(Icons.chevron_right), onTap: () => navigate(item));
+                });
+              },
+            ),
           ),
-        ),
-      ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, trail.last), child: const Text('Move here')),
+          ],
+        );
+      }),
     );
 
-    if (chosenFolder != null) {
-      final targetFolderId = chosenFolder.name == 'Root' ? null : chosenFolder.id;
+    if (chosenFolder != null && mounted) {
+      final targetFolderId = chosenFolder.id;
+      final count = _selectedIds.length;
       await widget.vaultService.moveFilesToFolder(_selectedIds.toList(), targetFolderId);
       await loadFiles();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Moved ${_selectedIds.length} item(s) to "${chosenFolder.name}"')),
+          SnackBar(content: Text('Moved $count item(s) to "${chosenFolder.name}"')),
         );
       }
     }
   }
 
   Future<void> _batchMoveToTrash() async {
-    final allActive = await widget.vaultService.getAllActiveFiles();
-    for (var file in allActive) {
-      if (file.id != null && _selectedIds.contains(file.id)) {
-        await widget.vaultService.softDeleteFile(file);
-      }
-    }
+    final moved = _files.where((f) => _selectedIds.contains(f.id)).toList();
+    await widget.vaultService.trashSelected(_selectedIds.toList());
     await loadFiles();
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Moved selected items to Recycle Bin')),
-      );
+      _undo(() async {
+        for (final file in moved) { await widget.vaultService.restoreFromTrash(file); }
+      });
     }
   }
 
+  void _undo(Future<void> Function() restore) {
+    ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(SnackBar(
+      content: const Text('Moved to recycle bin'),
+      action: SnackBarAction(label: 'Undo', onPressed: () async {
+        try { await restore(); await loadFiles(); }
+        catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(friendly(e)))); }
+      })));
+  }
+
+
   Future<void> _batchExportToGallery() async {
-    int exportedCount = 0;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700))),
-    );
-
-    try {
-      final allActive = await widget.vaultService.getAllActiveFiles();
-      for (var file in allActive) {
-        if (file.id != null && _selectedIds.contains(file.id)) {
-          await widget.vaultService.exportToGallery(
-            vaultFile: file,
-            password: widget.masterPassword,
-          );
-          exportedCount++;
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        final errStr = e.toString().toLowerCase();
-        final isDiskFull = errStr.contains('no space left') || errStr.contains('enospc') || errStr.contains('space');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              isDiskFull
-                  ? 'Insufficient phone storage space to export files.'
-                  : 'Failed to export: $e',
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) Navigator.pop(context);
-    }
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Exported $exportedCount file(s) to phone Downloads/Gallery')),
-      );
-    }
+    final selected = _files.where((file) => _selectedIds.contains(file.id)).toList();
+    if (!await confirmExport(context, selected.length) || !mounted) return;
+    await showDialog<void>(context: context, barrierDismissible: false,
+      builder: (_) => TransferDialog(service: widget.vaultService, password: widget.masterPassword,
+        exports: selected));
     await loadFiles();
   }
 
@@ -1015,8 +861,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                   ? TextField(
                       autofocus: true,
                       onChanged: (val) { _searchQuery = val; loadFiles(); },
-                      decoration: const InputDecoration(
-                        hintText: 'Search encrypted files...',
+                      decoration: InputDecoration(
+                        hintText: _duplicates ? 'Search filenames' : 'Search names or tags',
                         border: InputBorder.none,
                       ),
                     )
@@ -1025,23 +871,32 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
               ? [
                   IconButton(
                     icon: Icon(isAllSelected ? Icons.select_all : Icons.deselect),
-                    tooltip: isAllSelected ? 'Deselect All' : 'Select loaded files',
-                    onPressed: _toggleSelectAll,
+                    tooltip: isAllSelected ? 'Deselect all' : 'Select files',
+                    onPressed: _isLoading ? null : _toggleSelectAll,
                   ),
                   IconButton(
-                    icon: const Icon(Icons.drive_file_move_outlined, color: Color(0xFFFFD700)),
+                    icon: Icon(Icons.drive_file_move_outlined, color: Theme.of(context).colorScheme.primary),
                     tooltip: 'Move to Folder',
-                    onPressed: _moveSelectedToFolder,
+                    onPressed: _isLoading ? null : _moveSelectedToFolder,
                   ),
+                PopupMenuButton<bool>(
+                  enabled: !_isLoading,
+                  icon: const Icon(Icons.ios_share),
+                  tooltip: 'Export selected files',
+                  onSelected: (encrypted) async {
+                    if (!encrypted) return _batchExportToGallery();
+                    final selected = _files.where((f) => _selectedIds.contains(f.id)).toList();
+                    await saveEncryptedSelection(context, widget.vaultService, widget.masterPassword, selected);
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: true, child: Text('Save encrypted share')),
+                    PopupMenuItem(value: false, child: Text('Export unencrypted')),
+                  ],
+                ),
                   IconButton(
-                    icon: const Icon(Icons.download_outlined, color: Color(0xFFFFD700)),
-                    tooltip: 'Export Selected',
-                    onPressed: _batchExportToGallery,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.delete, color: Colors.redAccent),
+                    icon: Icon(Icons.delete, color: Theme.of(context).colorScheme.error),
                     tooltip: 'Move Selected to Trash',
-                    onPressed: _batchMoveToTrash,
+                    onPressed: _isLoading ? null : _batchMoveToTrash,
                   ),
                   IconButton(
                     icon: const Icon(Icons.close),
@@ -1053,12 +908,12 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                 ]
               : [
                   IconButton(
-                    icon: const Icon(Icons.create_new_folder_outlined, color: Color(0xFFFFD700)),
+                    icon: Icon(Icons.create_new_folder_outlined, color: Theme.of(context).colorScheme.primary),
                     tooltip: 'New Folder',
                     onPressed: _createNewFolderDialog,
                   ),
                   IconButton(
-                    icon: const Icon(Icons.delete_outline, color: Colors.amber),
+                    icon: Icon(Icons.delete_outline, color: Theme.of(context).colorScheme.primary),
                     tooltip: 'Recycle Bin',
                     onPressed: () async {
                       await Navigator.push(
@@ -1092,19 +947,41 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
         ),
         body: Column(
           children: [
+            if (_currentFolder == null && !_isSearching && !_isSelectionMode && !_duplicates && !_favorites &&
+                MediaQuery.sizeOf(context).height > 560)
+              LibrarySummary(service: widget.vaultService, revision: _revision),
+            if (_pendingImport != null && !_isSelectionMode && !_isSearching)
+              Row(children: [
+                Expanded(child: TextButton.icon(onPressed: _isLoading ? null : _resumeImport,
+                    icon: const Icon(Icons.restore),
+                    label: Text(_pendingImport!['move'] == true
+                        ? 'Resume interrupted move' : 'Resume interrupted copy'))),
+                IconButton(tooltip: 'Dismiss reminder', icon: const Icon(Icons.close),
+                    onPressed: () async {
+                      final task = _pendingImport;
+                      if (task == null) return;
+                      final repo = widget.vaultService.backups.repo;
+                      await ImportCheckpoint.dismiss(repo, task);
+                      try {
+                        await platform.invokeMethod<bool>('forgetCopyResume',
+                            {'prefix': "${repo.database.space}/${task['prefix']}"});
+                      } catch (_) {}
+                      if (mounted && identical(task, _pendingImport)) setState(() => _pendingImport = null);
+                    }),
+              ]),
             Padding(
               padding: const EdgeInsets.only(left: 16),
               child: Row(children: [
                 Expanded(child: Text(
-                  '${filtered.length} files • ${(filtered.fold<int>(0, (sum, item) => sum + item.size) / 1048576).toStringAsFixed(1)} MB',
+                '${_folders.length + filtered.length} shown • $_sort',
                   maxLines: 1, overflow: TextOverflow.ellipsis)),
                 PopupMenuButton<String>(
-                  tooltip: 'Sort by $_sort',
+                  tooltip: 'Sort this folder by $_sort',
                   icon: const Icon(Icons.sort),
                   initialValue: _sort,
                   onSelected: (value) {
                     _sort = value;
-                    widget.vaultService.gallery.save('sort', value);
+                    widget.vaultService.gallery.save(_sortKey(_currentFolder?.id), value);
                     loadFiles();
                   },
                   itemBuilder: (_) => [
@@ -1116,6 +993,10 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                   tooltip: 'Library view',
                   icon: Icon(_list ? Icons.view_list : Icons.grid_view),
                   onSelected: (mode) {
+                    if (mode == 'opened') {
+                      _showRecentFiles();
+                      return;
+                    }
                     if (mode == 'duplicates') {
                       _duplicates = !_duplicates;
                       _favorites = false;
@@ -1126,7 +1007,8 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     setState(() { _list = mode == 'list'; _compact = mode == 'compact'; });
                   },
                   itemBuilder: (_) => [
-                    const PopupMenuItem(value: 'grid', child: Text('Grid')),
+                      const PopupMenuItem(value: 'opened', child: Text('Recently opened')),
+                      const PopupMenuItem(value: 'grid', child: Text('Grid')),
                     const PopupMenuItem(value: 'compact', child: Text('Compact grid')),
                     const PopupMenuItem(value: 'list', child: Text('List')),
                     PopupMenuItem(value: 'duplicates', child: Text(_duplicates ? 'End duplicate scan' : 'Find identical files')),
@@ -1140,7 +1022,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-                color: Colors.white10,
+                color: Theme.of(context).colorScheme.outlineVariant,
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
@@ -1150,19 +1032,19 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                           setState(() => _folderBreadcrumbs.clear());
                           loadFiles();
                         },
-                        child: const Row(
+                        child: Row(
                           children: [
-                            Icon(Icons.home, size: 18, color: Color(0xFFFFD700)),
-                            SizedBox(width: 4),
-                            Text('Vault', style: TextStyle(color: Color(0xFFFFD700), fontWeight: FontWeight.bold)),
+                            Icon(Icons.home, size: 18, color: Theme.of(context).colorScheme.primary),
+                            const SizedBox(width: 4),
+                            Text('Vault', style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.bold)),
                           ],
                         ),
                       ),
                       ..._folderBreadcrumbs.map((f) {
                         return Row(
                           children: [
-                            const Text(' / ', style: TextStyle(color: Colors.white38)),
-                            Text(f.name, style: const TextStyle(color: Colors.white70)),
+                            Text(' / ', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                            Text(f.name, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                           ],
                         );
                       }),
@@ -1186,7 +1068,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     selected: _mediaFilter == VaultMediaTypeFilter.all,
                     selectedColor: const Color(0xFFFFD700),
                     labelStyle: TextStyle(
-                      color: _mediaFilter == VaultMediaTypeFilter.all ? Colors.black : Colors.white,
+                      color: _mediaFilter == VaultMediaTypeFilter.all ? Colors.black : Theme.of(context).colorScheme.onSurface,
                     ),
                     onSelected: (_) { _mediaFilter = VaultMediaTypeFilter.all; loadFiles(); },
                   ),
@@ -1196,7 +1078,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     selected: _mediaFilter == VaultMediaTypeFilter.photos,
                     selectedColor: const Color(0xFFFFD700),
                     labelStyle: TextStyle(
-                      color: _mediaFilter == VaultMediaTypeFilter.photos ? Colors.black : Colors.white,
+                      color: _mediaFilter == VaultMediaTypeFilter.photos ? Colors.black : Theme.of(context).colorScheme.onSurface,
                     ),
                     onSelected: (_) { _mediaFilter = VaultMediaTypeFilter.photos; loadFiles(); },
                   ),
@@ -1206,7 +1088,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     selected: _mediaFilter == VaultMediaTypeFilter.videos,
                     selectedColor: const Color(0xFFFFD700),
                     labelStyle: TextStyle(
-                      color: _mediaFilter == VaultMediaTypeFilter.videos ? Colors.black : Colors.white,
+                      color: _mediaFilter == VaultMediaTypeFilter.videos ? Colors.black : Theme.of(context).colorScheme.onSurface,
                     ),
                     onSelected: (_) { _mediaFilter = VaultMediaTypeFilter.videos; loadFiles(); },
                   ),
@@ -1216,7 +1098,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     selected: _mediaFilter == VaultMediaTypeFilter.documents,
                     selectedColor: const Color(0xFFFFD700),
                     labelStyle: TextStyle(
-                      color: _mediaFilter == VaultMediaTypeFilter.documents ? Colors.black : Colors.white,
+                      color: _mediaFilter == VaultMediaTypeFilter.documents ? Colors.black : Theme.of(context).colorScheme.onSurface,
                     ),
                     onSelected: (_) { _mediaFilter = VaultMediaTypeFilter.documents; loadFiles(); },
                   ),
@@ -1226,27 +1108,33 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                     selected: _mediaFilter == VaultMediaTypeFilter.audio,
                     selectedColor: const Color(0xFFFFD700),
                     labelStyle: TextStyle(
-                      color: _mediaFilter == VaultMediaTypeFilter.audio ? Colors.black : Colors.white,
+                      color: _mediaFilter == VaultMediaTypeFilter.audio ? Colors.black : Theme.of(context).colorScheme.onSurface,
                     ),
                     onSelected: (_) { _mediaFilter = VaultMediaTypeFilter.audio; loadFiles(); },
                   ),
                 ],
               ),
             ),
+            if (!_isLoading && _listingError != null)
+              Row(children: [
+                const SizedBox(width: 16),
+                Expanded(child: Text(_listingError!)),
+                TextButton(onPressed: () => loadFiles(), child: const Text('Retry')),
+              ]),
             Expanded(
               child: _isLoading
-                  ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)))
+                  ? Center(child: CircularProgressIndicator(color: Theme.of(context).colorScheme.primary))
                   : (_folders.isEmpty && filtered.isEmpty)
-                      ? ListView(
+                      ? _listingError != null ? const SizedBox.shrink() : ListView(
                           children: [
                             const SizedBox(height: 100),
                             Center(
                               child: Text(
-                                _files.isEmpty && _folders.isEmpty
+                                !_isSearching && !_favorites && !_duplicates && _mediaFilter == VaultMediaTypeFilter.all
                                     ? 'This folder is empty.\nTap + to add files or create folders.'
                                     : 'No matching items found.',
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(color: Colors.white54),
+                                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                               ),
                             ),
                           ],
@@ -1268,21 +1156,32 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                                 onLongPress: () {
                                   showModalBottomSheet(
                                     context: context,
-                                    backgroundColor: const Color(0xFF1E1E1E),
+                                    backgroundColor: Theme.of(context).colorScheme.surface,
                                     builder: (ctx) => SafeArea(
                                       child: Column(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           ListTile(
-                                            leading: const Icon(Icons.edit, color: Color(0xFFFFD700)),
+                                            leading: Icon(Icons.edit, color: Theme.of(context).colorScheme.primary),
                                             title: const Text('Rename Folder'),
                                             onTap: () {
                                               Navigator.pop(ctx);
                                               _renameFolderDialog(folder);
                                             },
                                           ),
-                                          ListTile(
-                                            leading: const Icon(Icons.delete, color: Colors.redAccent),
+                            ListTile(
+                              leading: const Icon(Icons.palette_outlined),
+                              title: const Text('Folder appearance'),
+                              onTap: () async {
+                                Navigator.pop(ctx);
+                                final style = await pickFolderStyle(context);
+                                if (style == null || !mounted) return;
+                                await widget.vaultService.gallery.save('style_${folder.id}', style.toString());
+                                if (mounted) setState(() => _folderStyles[folder.id!] = style);
+                              },
+                            ),
+                            ListTile(
+                                            leading: Icon(Icons.delete, color: Theme.of(context).colorScheme.error),
                                             title: const Text('Delete Folder'),
                                             onTap: () {
                                               Navigator.pop(ctx);
@@ -1296,15 +1195,15 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                                 },
                                 child: Container(
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFF2A2A2A),
+                                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
                                     borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.5), width: 1.5),
+                                    border: Border.all(color: Theme.of(context).colorScheme.primary.withOpacity(0.5), width: 1.5),
                                   ),
                                   child: Column(
                                     mainAxisSize: MainAxisSize.min,
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
-                                      const Icon(Icons.folder, color: Color(0xFFFFD700), size: 42),
+                        folderIcon(context, _folderStyles[folder.id] ?? 0),
                                       const SizedBox(height: 6),
                                       Padding(
                                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -1336,8 +1235,9 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                             if (_list) {
                               return ListTile(
                                 leading: SizedBox.square(dimension: 48, child: icon),
-                                title: Text(file.originalName, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                subtitle: Text('${file.favorite ? "★ " : ""}${(file.size / 1048576).toStringAsFixed(2)} MB'),
+                  subtitle: Row(children: [FileStatus(widget.vaultService,file), const SizedBox(width: 4),
+                    Flexible(child: Text('${file.favorite ? "★ " : ""}${storageSize(file.size)}'))]),
+                  title: Text(file.originalName, maxLines: 1, overflow: TextOverflow.ellipsis),
                                 selected: isSelected,
                                 onTap: () => _viewFile(file),
                                 onLongPress: () => _toggleSelection(file.id),
@@ -1354,7 +1254,7 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                                   color: Theme.of(context).colorScheme.surface,
                                   borderRadius: BorderRadius.circular(8),
                                   border: Border.all(
-                                    color: isSelected ? const Color(0xFFFFD700) : Colors.white12,
+                                    color: isSelected ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.outlineVariant,
                                     width: isSelected ? 2 : 1,
                                   ),
                                 ),
@@ -1380,15 +1280,16 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
                                         ],
                                       ),
                                     ),
+                  if (!_isSelectionMode) Positioned(top: 10, left: 8, child: FileStatus(widget.vaultService,file)),
                                     if (!_isSelectionMode)
                                       Positioned(right: 0, top: 0, child: IconButton(
                                         onPressed: () => _details(file), tooltip: 'File details and favorites',
-                                        icon: Icon(file.favorite ? Icons.star : Icons.more_vert, color: Colors.amber))),
+                                        icon: Icon(file.favorite ? Icons.star : Icons.more_vert, color: Theme.of(context).colorScheme.primary))),
                                     if (isSelected)
-                                      const Positioned(
+                                      Positioned(
                                         top: 6,
                                         right: 6,
-                                        child: Icon(Icons.check_circle, color: Color(0xFFFFD700), size: 20),
+                                        child: Icon(Icons.check_circle, color: Theme.of(context).colorScheme.primary, size: 20),
                                       ),
                                   ],
                                 ),
@@ -1405,12 +1306,14 @@ class VaultGalleryScreenState extends State<VaultGalleryScreen> {
 }
 
 class FileViewerScreen extends StatefulWidget {
+  final Future<void> Function()? refresh;
   final List<VaultFile> files;
   final int initialIndex;
   final VaultService vaultService;
   final String masterPassword;
 
-  const FileViewerScreen({
+  final ValueChanged<VaultFile>? onViewed;
+  const FileViewerScreen({this.refresh, this.onViewed,
     super.key,
     required this.files,
     required this.initialIndex,
@@ -1500,6 +1403,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
           await service.secureCleanup(temp);
         } else {
           _decryptedCache[position] = temp;
+          if (position == _currentIndex) widget.onViewed?.call(_currentFiles[position]);
         }
       } catch (_) {
         if (generation == _generation) _failed.add(position);
@@ -1512,17 +1416,17 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
 
   Future<void> _exportCurrentToPublicGallery() async {
     if (_currentFiles.isEmpty) return;
+    if (!await confirmExport(context, 1) || !mounted) return;
     final vaultFile = _currentFiles[_currentIndex];
     try {
-      final secSettings = widget.vaultService.securitySettingsService;
-      if (secSettings != null) secSettings.isIntentionalBackground = true;
+
 
       await widget.vaultService.exportToGallery(
         vaultFile: vaultFile,
         password: widget.masterPassword,
       );
 
-      if (secSettings != null) secSettings.isIntentionalBackground = false;
+
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1538,28 +1442,31 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
             content: Text(
               isDiskFull
                   ? 'Insufficient phone storage space to export files.'
-                  : 'Failed to export: $e',
+                  : friendly(e),
             ),
           ),
         );
       }
-    } finally {
-      if (mounted) widget.vaultService.securitySettingsService?.isIntentionalBackground = false;
     }
   }
 
   Future<void> _moveCurrentToTrash() async {
     if (_currentFiles.isEmpty) return;
     final vaultFile = _currentFiles[_currentIndex];
-
+    final service = widget.vaultService;
+    final refresh = widget.refresh;
     await _wipeEntireCache();
     if (!mounted) return;
     await widget.vaultService.softDeleteFile(vaultFile);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Moved to Recycle Bin')),
-      );
+          SnackBar(content: const Text('Moved to recycle bin'),
+            action: SnackBarAction(label: 'Undo', onPressed: () async {
+              await service.restoreFromTrash(vaultFile);
+              await refresh?.call();
+            })));
+
       setState(() {
         _currentFiles.removeAt(_currentIndex);
         if (_currentFiles.isEmpty) {
@@ -1585,6 +1492,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
+        foregroundColor: Colors.white,
         title: Text(vaultFile.originalName, style: const TextStyle(fontSize: 16)),
         actions: [
           IconButton(
@@ -1605,7 +1513,8 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
           setState(() {
             _currentIndex = index;
           });
-          _loadSingleFile(index);
+                if (_decryptedCache.containsKey(index)) widget.onViewed?.call(_currentFiles[index]);
+                _loadSingleFile(index);
         },
         itemCount: _currentFiles.length,
         itemBuilder: (context, index) {
@@ -1619,6 +1528,7 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
 
           return _FileViewerItem(
             key: ValueKey(tempFile.path),
+            current: index == _currentIndex,
             vaultFile: file,
             tempFile: tempFile,
             vaultService: widget.vaultService,
@@ -1630,12 +1540,14 @@ class _FileViewerScreenState extends State<FileViewerScreen> with WidgetsBinding
 }
 
 class _FileViewerItem extends StatefulWidget {
+  final bool current;
   final VaultFile vaultFile;
   final File tempFile;
   final VaultService vaultService;
 
   const _FileViewerItem({
     super.key,
+    required this.current,
     required this.vaultFile,
     required this.tempFile,
     required this.vaultService,
@@ -1657,7 +1569,16 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (widget.vaultFile.category == VaultFileCategory.video) _initVideoPlayer();
+    if (widget.vaultFile.category == VaultFileCategory.video ||
+        widget.vaultFile.category == VaultFileCategory.audio) {
+      _initVideoPlayer();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_FileViewerItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.current && oldWidget.current) _videoController?.pause();
   }
 
   @override
@@ -1692,21 +1613,19 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
   }
 
   Future<void> _openWithSystemApp() async {
+    if (!await ask(context, 'Open in another app?',
+        'That app may keep an unencrypted copy.',
+        'Open') || !mounted) {
+      return;
+    }
     final active = _activeFile;
 
     try {
-      final secSettings = widget.vaultService.securitySettingsService;
-      if (secSettings != null) secSettings.isIntentionalBackground = true;
-
-      try {
-        await OpenFilex.open(active.path);
-      } finally {
-        if (secSettings != null) secSettings.isIntentionalBackground = false;
-      }
+      await OpenFilex.open(active.path);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error opening file: $e')),
+          SnackBar(content: Text(friendly(e))),
         );
       }
     }
@@ -1718,13 +1637,17 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
 
     if (_isError) {
       return const Center(
-        child: Text('Failed to decrypt file', style: TextStyle(color: Colors.redAccent)),
+        child: Text('Unable to play this media format', style: TextStyle(color: Colors.redAccent)),
       );
     }
 
 
 
     final category = widget.vaultFile.category;
+    final ext = p.extension(widget.vaultFile.originalName).toLowerCase();
+    if (['.pdf','.txt','.csv','.json','.md','.log'].contains(ext)) {
+      return DocumentReader(active, key: ValueKey(active.path), pdf: ext == '.pdf');
+    }
 
     if (category == VaultFileCategory.image) {
       return InteractiveViewer(
@@ -1737,6 +1660,34 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
           ),
         ),
       );
+    } else if (category == VaultFileCategory.audio) {
+      if (!_isVideoInitialized) return const Center(child: CircularProgressIndicator());
+      final player = _videoController!;
+      String time(Duration d) => d.toString().split('.').first;
+      return Center(child: SingleChildScrollView(padding: const EdgeInsets.all(24),
+        child: ValueListenableBuilder<VideoPlayerValue>(valueListenable: player,
+          builder: (context, value, _) => Column(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.audiotrack, size: 80, color: Colors.white),
+            const SizedBox(height: 24),
+            Text(widget.vaultFile.originalName, textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white, fontSize: 18)),
+            const SizedBox(height: 16),
+            VideoProgressIndicator(player, allowScrubbing: true,
+                padding: const EdgeInsets.symmetric(vertical: 18)),
+            Text('${time(value.position)} / ${time(value.duration)}',
+                style: const TextStyle(color: Colors.white)),
+            IconButton(iconSize: 60, color: Colors.white,
+              tooltip: value.isPlaying ? 'Pause' : 'Play',
+              icon: Icon(value.isPlaying ? Icons.pause_circle : Icons.play_circle),
+              onPressed: !widget.current ? null : () async {
+                if (value.isPlaying) {
+                  await player.pause();
+                } else {
+                  if (value.isCompleted) await player.seekTo(Duration.zero);
+                  if (mounted && widget.current) await player.play();
+                }
+              }),
+          ]))));
     } else if (category == VaultFileCategory.video) {
       return Center(
         child: _isVideoInitialized
@@ -1780,7 +1731,7 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
             const SizedBox(height: 16),
             Text(
               widget.vaultFile.originalName,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 8),
@@ -1791,7 +1742,7 @@ class _FileViewerItemState extends State<_FileViewerItem> with WidgetsBindingObs
             const SizedBox(height: 32),
             ElevatedButton.icon(
               icon: const Icon(Icons.open_in_new, color: Colors.black),
-              label: const Text('Open / Preview File'),
+              label: const Text('Open file'),
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFFFFD700),
                 foregroundColor: Colors.black,

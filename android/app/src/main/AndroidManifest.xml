@@ -18,7 +18,7 @@
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
-        android:label="VeilVault"
+        android:label="@string/veilvault_label"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

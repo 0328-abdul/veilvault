@@ -1,3 +1,5 @@
+import 'file_digest.dart';
+import '../vault/cache_maintenance.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
@@ -87,6 +89,9 @@ class DriveService implements BackupSource {
     await _googleSignIn.signOut();
     _currentUser = null;
     _driveApi = null;
+    await CacheMaintenance.bestEffort(() async {
+      await CacheMaintenance.trimDownloads(await getTemporaryDirectory(), budget: 0);
+    });
   }
 
   static const indexName = 'vault.index.v2';
@@ -117,13 +122,13 @@ class DriveService implements BackupSource {
     String? pageToken;
 
     do {
-      final fileList = await _driveApi!.files.list(
+      final fileList = await _withRetry(() => _driveApi!.files.list(
         spaces: 'appDataFolder',
         q: 'trashed = false',
         $fields: 'nextPageToken, files(id, name, size, createdTime, modifiedTime, sha256Checksum)',
         pageToken: pageToken,
-        pageSize: 1000,
-      );
+        pageSize: 500,
+      ));
 
       if (fileList.files != null) {
         allFiles.addAll(fileList.files!);
@@ -139,14 +144,20 @@ class DriveService implements BackupSource {
   Future<void> downloadEncryptedFile({
     required String fileId,
     required File destinationFile,
-  }) async {
+  }) => _download(fileId, destinationFile, null);
+
+  Future<void> downloadListed(drive.File entry, File destination) =>
+      _download(entry.id!, destination,
+          entry.size != null && entry.sha256Checksum != null ? entry : null);
+
+  Future<void> _download(String fileId, File destinationFile, drive.File? listed) async {
     if (_driveApi == null) throw Exception('Google Drive is not connected');
 
     final api = _driveApi!;
     final account = _currentUser!.id;
     if (!_downloading.add(fileId)) throw StateError('Download already active');
     try {
-      final info = await _withRetry(() async => (await api.files.get(fileId,
+      final info = listed ?? await _withRetry<drive.File>(() async => (await api.files.get(fileId,
           $fields: 'name,size,sha256Checksum')) as drive.File);
       final size = int.parse(info.size!);
       final digest = info.sha256Checksum;
@@ -154,6 +165,7 @@ class DriveService implements BackupSource {
       final root = await getTemporaryDirectory();
       final key = sha256.convert(utf8.encode('$account/$fileId/$digest'));
       final part = File('${root.path}/$key.vvpart');
+      if (!CacheMaintenance.beginDownload(part)) throw StateError('Download already active');
       try {
         await _withRetry(() async {
           if (_currentUser?.id != account) throw StateError('Account changed');
@@ -167,7 +179,7 @@ class DriveService implements BackupSource {
           }
           final actual = await part.length();
           if (actual < size) throw const FormatException('Incomplete download');
-          if (actual != size || (digest != null && (await sha256.bind(part.openRead()).first).toString() != digest)) {
+          if (actual != size || (digest != null && await fileDigest(part) != digest)) {
             await part.delete();
             throw const FormatException('Drive checksum does not match');
           }
@@ -175,7 +187,8 @@ class DriveService implements BackupSource {
           await part.rename(destinationFile.path);
         });
       } finally {
-        if (!resumable && await part.exists()) await part.delete();
+        await CacheMaintenance.finishDownload(part,
+            resumable: resumable && _currentUser?.id == account);
       }
     } finally {
       _downloading.remove(fileId);

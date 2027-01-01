@@ -1,5 +1,9 @@
+import '../auth/portable_recovery.dart';
+import '../vault/cache_maintenance.dart';
+import '../vault/library_summary.dart';
+import '../../experience.dart';
 import 'dart:convert';
-import 'package:crypto/crypto.dart';
+import 'file_digest.dart';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -8,16 +12,19 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'backup_controller.dart';
+import 'restore_selection.dart';
 import '../vault/vault_service.dart';
 import 'drive_service.dart';
 
 class CloudSyncScreen extends StatefulWidget {
   final DriveService driveService;
   final String password;
+  final bool localOnly;
+  final int restoreIntent;
   final VaultService vaultService;
 
   const CloudSyncScreen({
-    super.key,
+    super.key, this.localOnly = false, this.restoreIntent = 0,
     required this.driveService,
     required this.password,
     required this.vaultService,
@@ -41,6 +48,8 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   String? _statusMessage;
   static const _channel = MethodChannel('com.example.veilvault/security');
   String _queueStatus = '';
+  int _summaryRevision = 0;
+  String? _signInCode;
   bool _daily = false;
   bool _wifi = false;
   bool _charging = false;
@@ -61,9 +70,19 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     }
     try {
       if (!await settings.backupDue(account) || !mounted || !_daily) return;
-      if (!await settings.conditionsMet() || !mounted) return;
-      final local = await widget.vaultService.getAllActiveFiles();
-      if (!mounted || local.isEmpty || _cloudFiles.length > local.length) return;
+      if (!await settings.conditionsMet() || !mounted) {
+        _update(() => _statusMessage = 'Waiting for your Wi-Fi or charging conditions.');
+        return;
+      }
+      final active = await widget.vaultService.activeNames();
+      if (!mounted || active.isEmpty) return;
+      final health = widget.vaultService.backups.health.value;
+
+      if (!health.checked || !await widget.vaultService.backups.repo.database
+          .accountedFor(health.verified.difference(active))) {
+        _update(() => _statusMessage = 'Daily backup paused. Check the latest backup and restore missing files or back up manually.');
+        return;
+      }
       _update(() => _isLoading = true);
       await widget.vaultService.backups.sync(widget.driveService, widget.password,
           cancelled: () => !mounted || !_daily || account != widget.driveService.currentUser?.id ||
@@ -74,7 +93,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       await settings.recordBackup(account);
       if (mounted) await _loadCloudBackups();
     } catch (error) {
-      _update(() => _statusMessage = 'Daily backup paused. $error');
+      _update(() => _statusMessage = friendly(error));
     } finally {
       _update(() => _isLoading = false);
     }
@@ -83,11 +102,24 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   @override
   void initState() {
     super.initState();
-    refreshSettings();
-    _initDriveSession().then((_) {
-      if (mounted) _runScheduledBackup();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      if (!widget.localOnly) {
+        await refreshSettings();
+        if (!mounted) return;
+        try { await _initDriveSession(); } catch (e) { _update(() => _statusMessage = friendly(e)); }
+      }
+      if (!mounted) return;
+      if (widget.restoreIntent == 2) {
+        await _portable(false);
+      } else if (widget.restoreIntent == 1 && !widget.localOnly) {
+        if (!widget.driveService.isSignedIn) await _handleSignIn();
+        if (mounted && _indexes.isNotEmpty) await _restoreFullVaultStructureAndFiles();
+      } else if (!widget.localOnly) {
+        await _runScheduledBackup();
+      }
     });
-    _schedule = Timer.periodic(const Duration(minutes: 15), (_) => _runScheduledBackup());
+    if (!widget.localOnly) _schedule = Timer.periodic(const Duration(minutes: 15), (_) => _runScheduledBackup());
   }
 
   Future<void> _checkQueue() async {
@@ -115,30 +147,43 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       final cloud = await driveService.listEncryptedBackups();
       if (!mounted) return;
       final present = {for (final f in cloud) f.name: f.sha256Checksum};
+      final digests = <String, String>{};
       await service.backups.prepareSnapshot(widget.password, () => !mounted, (files) async {
-        final entries = <Map<String, dynamic>>[];
-        for (final entry in files.entries) {
-          if (!mounted || driveService.currentUser?.id != account) throw StateError('Session ended');
-          final digest = (await sha256.bind(entry.value.openRead()).first).toString();
-          if (entry.key != DriveService.indexName && present[entry.key] == digest) continue;
-          entries.add({'name': entry.key, 'hash': digest, 'size': await entry.value.length()});
+        final index = files[DriveService.indexName]!;
+        final descriptor = File('${index.parent.path}/queue.jsonl');
+        final writer = descriptor.openWrite();
+        int count = 0;
+        try {
+          for (final entry in files.entries) {
+            if (!mounted || driveService.currentUser?.id != account || service.backups.stopped) {
+              throw StateError('Backup cancelled');
+            }
+            final digest = digests[entry.key] ?? await fileDigest(entry.value);
+            final skip = entry.key != DriveService.indexName && present[entry.key] == digest;
+            writer.writeln(jsonEncode({'name': entry.key, 'skip': skip, 'hash': digest, 'size': await entry.value.length()}));
+            if (++count % 200 == 0) await writer.flush();
+          }
+        } finally { await writer.close(); }
+        if (!mounted || driveService.currentUser?.id != account || service.backups.stopped) {
+          throw StateError('Backup cancelled');
         }
-        if (!mounted) throw StateError('Session ended');
         await _channel.invokeMethod<void>('queueBackup', {
-          'account': account, 'entries': jsonEncode(entries), 'path': files[DriveService.indexName]!.path,
+          'account': account, 'count': count, 'path': index.path,
           'wifi': _wifi, 'charging': _charging,
         });
-      });
+      }, digests: digests);
       _update(() => _statusMessage = null);
       await _checkQueue();
     } catch (e) {
-      _update(() => _statusMessage = 'Queue error. $e');
+      _update(() => _statusMessage = friendly(e));
     } finally {
       _update(() => _isLoading = false);
     }
   }
 
   Future<void> refreshSettings() async {
+    _update(() => _summaryRevision++);
+    if (widget.localOnly) return;
     await _checkQueue();
     if (!mounted) return;
     final secSettings = widget.vaultService.securitySettingsService;
@@ -162,6 +207,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _handleSignIn() async {
+    _signInCode = null;
     _update(() => _isLoading = true);
     try {
       final settings = widget.vaultService.securitySettingsService;
@@ -172,10 +218,14 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       if (success) {
         await _loadCloudBackups();
       } else {
-        _update(() => _statusMessage = 'Google Sign-In canceled');
+        _update(() => _statusMessage = 'Google sign-in cancelled.');
       }
     } catch (e) {
-      _update(() => _statusMessage = 'Sign in failed: $e');
+      _update(() {
+        _statusMessage = friendly(e);
+        _signInCode = e is PlatformException && e.message?.contains('10:') == true
+          ? 'Google Sign-In • DEVELOPER_ERROR (10)' : 'Google Sign-In • ${e.runtimeType}';
+      });
     } finally {
       _update(() => _isLoading = false);
     }
@@ -184,6 +234,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   Future<void> _handleSignOut() async {
     if (Platform.isAndroid) await _channel.invokeMethod<void>('cancelQueue');
     await widget.driveService.signOut();
+    widget.vaultService.backups.clearHealth();
     _update(() {
       _daily = false;
       _indexes = [];
@@ -200,6 +251,10 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     _update(() => _isLoading = true);
     try {
       final files = await widget.driveService.listEncryptedBackups();
+      final owner = widget.driveService.currentUser?.id;
+      if (!mounted || owner == null) return;
+      await widget.vaultService.backups.refreshHealth(files, owner, widget.password, widget.driveService);
+      if (!mounted || widget.driveService.currentUser?.id != owner) return;
       final hasDb = files.any((f) => DriveService.isIndex(f.name));
       final blobsOnly = files.where((f) => !DriveService.isIndex(f.name)).toList();
 
@@ -234,12 +289,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         _statusMessage = null;
       });
     } catch (e) {
+      widget.vaultService.backups.clearHealth();
       final errStr = e.toString().toLowerCase();
       if (errStr.contains('401') || errStr.contains('unauthorized')) {
         await _handleSignOut();
         _update(() => _statusMessage = 'Google session expired. Please connect again.');
       } else {
-        _update(() => _statusMessage = 'Failed to load backups: $e');
+        _update(() => _statusMessage = friendly(e));
       }
     } finally {
       _update(() => _isLoading = false);
@@ -274,11 +330,69 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     });
   }
 
-  Future<void> _portable(bool exporting) async {
+  Future<void> _checkIntegrity() async {
+    final service = widget.vaultService;
+    if (_isLoading || service.rotation.busy || service.backups.busy) return;
+    if (!await ask(context, 'Check vault files?',
+        'VeilVault will read and authenticate every active file locally. Large libraries can take several minutes. No files will be changed.',
+        'Start check') || !mounted) {
+      return;
+    }
+    _update(() => _isLoading = true);
+    final progress = ValueNotifier<(int, int)>((0, 0));
+    final dialog = showDialog<void>(context: context, barrierDismissible: false,
+      builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
+        title: const Text('Checking vault'),
+        scrollable: true,
+        content: ValueListenableBuilder<(int, int)>(valueListenable: progress,
+          builder: (_, value, _) => Column(mainAxisSize: MainAxisSize.min, children: [
+            LinearProgressIndicator(value: value.$2 == 0 ? null : value.$1 / value.$2),
+            Text('${value.$1} of ${value.$2} files checked'),
+            _TransferActions(service.backups),
+          ])),
+      )));
+    var checked = 0;
+    Map<String, String>? damaged;
+    try {
+      damaged = await service.backups.checkIntegrity(widget.password,
+          (done, total) { checked = done; progress.value = (done, total); });
+    } catch (error) {
+      _update(() => _statusMessage = friendly(error));
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      await dialog;
+      progress.dispose();
+      _update(() => _isLoading = false);
+    }
+    if (!mounted || damaged == null) return;
+    final report = damaged;
+    if (report.isEmpty) {
+      _update(() => _statusMessage = checked == 0 ? 'No active files to check.' : 'All $checked active files passed verification.');
+      return;
+    }
+    final action = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+      title: Text('${report.length} files need attention'),
+      scrollable: true,
+      content: Text(['Missing or unreadable files can be repaired from a healthy backup.',
+          ...report.values.take(15), if (report.length > 15) 'And ${report.length - 15} more'].join('\n')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        TextButton(onPressed: () => Navigator.pop(ctx, 'file'), child: const Text('Use backup file')),
+        if (_indexes.isNotEmpty) FilledButton(onPressed: () => Navigator.pop(ctx, 'drive'),
+            child: const Text('Use Drive')),
+      ],
+    ));
+    if (!mounted) return;
+    if (action == 'file') await _portable(false, initial: report.keys.toSet());
+    if (action == 'drive') await _restoreFullVaultStructureAndFiles(initial: report.keys.toSet());
+  }
+
+  Future<void> _portable(bool exporting, {Set<String>? initial}) async {
     final service = widget.vaultService;
     final settings = service.securitySettingsService;
     if (_isLoading || service.backups.busy || service.rotation.busy) return;
     final password = widget.password;
+    String? pickerCopy;
     _update(() { _isLoading = true; _statusMessage = 'Preparing encrypted backup…'; });
     try {
       if (exporting) {
@@ -289,10 +403,11 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
             throw StateError('Export cancelled');
           }
         });
-        _update(() => _statusMessage = 'Encrypted archive saved. Keep the current password for recovery.');
+        _update(() => _statusMessage = 'Encrypted backup saved. Keep this password for recovery.');
       } else {
         if (settings != null) settings.isIntentionalBackground = true;
         final result = await FilePicker.platform.pickFiles(type: FileType.any);
+        pickerCopy = result?.files.single.path;
         if (settings != null) settings.isIntentionalBackground = false;
         if (result == null || !mounted) {
           _update(() => _statusMessage = null);
@@ -300,30 +415,44 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         }
         final backup = PortableBackup(File(result.files.single.path!));
         String oldPassword = '';
+        var useKey = false;
         final accepted = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-          title: const Text('Merge encrypted backup?'),
+          title: const Text('Merge backup or encrypted share?'),
           content: TextField(obscureText: true, autocorrect: false, enableSuggestions: false,
               onChanged: (value) => oldPassword = value,
-              decoration: const InputDecoration(labelText: 'Old password if different')),
+              decoration: const InputDecoration(labelText: 'Share or previous backup password')),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Merge')),
+            TextButton(onPressed: () {
+              useKey = true;
+              Navigator.pop(ctx, true);
+            }, child: const Text('Use recovery file')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Review')),
           ],
         ));
+        if (accepted == true && useKey && mounted) {
+          final recovered = await PortableRecovery.pick(context, settings, service.backups.cipher.sodium);
+          if (recovered == null || !mounted) {
+            _update(() => _statusMessage = null);
+            return;
+          }
+          oldPassword = recovered;
+        }
         if (accepted != true || !mounted) {
           _update(() => _statusMessage = null);
           return;
         }
-        await service.backups.restore(driveService: backup, password: password,
+        await service.backups.restore(selectFiles: (index) => _chooseFiles(index, initial: initial), preview: (index, bytes, _) async => _preview(index, bytes, await backup.archive.lastModified()), driveService: backup, password: password,
             backupPassword: oldPassword.isEmpty ? null : oldPassword,
             onProgress: (_, __, message) => _update(() => _statusMessage = message));
         _update(() => _statusMessage = 'Archive verified and merged.');
       }
     } catch (error) {
-      _update(() => _statusMessage = 'Archive operation incomplete. $error');
+      _update(() => _statusMessage = friendly(error));
     } finally {
       if (settings != null) settings.isIntentionalBackground = false;
-      _update(() => _isLoading = false);
+      await CacheMaintenance.releasePickerCopy(pickerCopy);
+      _update(() { _summaryRevision++; _isLoading = false; });
     }
   }
 
@@ -356,13 +485,44 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       await widget.driveService.deleteBackupsInParallel(remove.toList());
       await _loadCloudBackups();
     } catch (error) {
-      _update(() => _statusMessage = 'History cleanup incomplete. $error');
+      _update(() => _statusMessage = friendly(error));
     } finally {
       _update(() => _isLoading = false);
     }
   }
 
-  Future<void> _restoreFullVaultStructureAndFiles() async {
+  Future<Set<String>?> _chooseFiles(BackupIndex index, {Set<String>? initial}) async {
+    if (!mounted) return null;
+    if (initial != null && initial.isNotEmpty) {
+      final available = index.files.map((f) => f.encryptedFileName).toSet();
+      if (!available.containsAll(initial)) {
+        final missing = initial.difference(available).length;
+        if (!await ask(context, 'Different snapshot',
+            '$missing requested files are absent from this backup. Choose another snapshot or review the available files.',
+            'Review available files') || !mounted) {
+          return null;
+        }
+      }
+    }
+    return showDialog<Set<String>>(context: context, barrierDismissible: false,
+        builder: (_) => RestoreSelection(index, initial: initial));
+  }
+
+  Future<bool> _preview(BackupIndex index, int space, DateTime? date) async {
+    if (!mounted) return false;
+    final files = index.files;
+    return ask(context, 'Review restore',
+      [if (date != null) date.toLocal().toString().split('.').first,
+        '${files.length} files • ${index.folders.length} folders',
+        'Backup data: ${storageSize(files.fold<int>(0,(n,f) => n + f.size))}',
+        'Estimated free space needed: ${storageSize(space)}',
+        ...files.take(5).map((f) => f.originalName),
+        if (files.length > 5) '+ ${files.length-5}',
+        'Verified files are kept. Damaged files can be repaired from this backup.',
+      ].join('\n'), 'Restore and merge');
+  }
+
+  Future<void> _restoreFullVaultStructureAndFiles({Set<String>? initial}) async {
     final selected = await showDialog<drive.File>(
       context: context,
       builder: (ctx) => SimpleDialog(
@@ -378,18 +538,19 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     );
     if (selected == null || !mounted) return;
     String? historicalPassword;
+    var useKey = false;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.settings_backup_restore, color: Color(0xFFFFD700)),
-            SizedBox(width: 10),
-            Expanded(
+            Icon(Icons.settings_backup_restore, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 10),
+            const Expanded(
               child: Text(
-                'Restore Entire Vault Structure?',
+                'Open backup?',
                 overflow: TextOverflow.ellipsis,
               ),
             ),
@@ -404,12 +565,16 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
-          ElevatedButton(
+            TextButton(onPressed: () {
+              useKey = true;
+              Navigator.pop(ctx, true);
+            }, child: const Text('Use recovery file')),
+            ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFFD700), foregroundColor: Colors.black),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Restore Full Vault'),
+            child: const Text('Review backup'),
           ),
         ],
       ),
@@ -417,6 +582,12 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
 
     if (confirm == true) {
       if (!mounted) return;
+      if (useKey) {
+        final service = widget.vaultService;
+        historicalPassword = await PortableRecovery.pick(context,
+            service.securitySettingsService, service.backups.cipher.sodium);
+        if (historicalPassword == null || !mounted) return;
+      }
 
       final progressNotifier = ValueNotifier<Map<String, dynamic>>({
         'processed': 0,
@@ -428,15 +599,15 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         context: context,
         barrierDismissible: false,
         builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
-          backgroundColor: const Color(0xFF1E1E1E),
+          backgroundColor: Theme.of(context).colorScheme.surface,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.settings_backup_restore, color: Color(0xFFFFD700)),
-              SizedBox(width: 10),
-              Expanded(
+              Icon(Icons.settings_backup_restore, color: Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 10),
+              const Expanded(
                 child: Text(
-                  'Restoring Vault...',
+                  'Restoring files',
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -456,14 +627,14 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                   children: [
                     LinearProgressIndicator(
                       value: progress,
-                      color: const Color(0xFFFFD700),
-                      backgroundColor: Colors.white12,
+                      color: Theme.of(context).colorScheme.primary,
+                      backgroundColor: Theme.of(context).colorScheme.outlineVariant,
                     ),
                     const SizedBox(height: 16),
                     _TransferActions(widget.vaultService.backups),
                     Text(
                       statusText,
-                      style: const TextStyle(color: Colors.white70),
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                       textAlign: TextAlign.center,
                     ),
                   ],
@@ -476,7 +647,8 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
 
       try {
         await widget.vaultService.backups.restore(
-          indexId: selected.id,
+          indexId: selected.id, preview: _preview,
+          selectFiles: (index) => _chooseFiles(index, initial: initial),
           backupPassword: historicalPassword,
           password: widget.password,
           driveService: widget.driveService,
@@ -491,7 +663,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         await _loadCloudBackups();
         _update(() => _statusMessage = 'Backup verified and merged. Existing local entries were kept.');
       } catch (e) {
-        _update(() => _statusMessage = 'Full restore error: $e');
+        _update(() => _statusMessage = friendly(e));
       } finally {
         if (mounted) Navigator.of(context, rootNavigator: true).pop();
       }
@@ -499,104 +671,53 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _batchRestoreCloudBackups() async {
-    final selectedFiles = _cloudFiles.where((f) => f.id != null && _selectedIds.contains(f.id)).toList();
-    if (selectedFiles.isEmpty) return;
-
-    if (!mounted) return;
-
-    int restoredCount = 0;
-    final progressStream = StreamController<double>();
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
-          children: [
-            Icon(Icons.download, color: Color(0xFFFFD700)),
-            SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'Restoring Backups...',
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        content: SingleChildScrollView(
-          child: StreamBuilder<double>(
-            stream: progressStream.stream,
-            initialData: 0.0,
-            builder: (context, snapshot) {
-              final progress = snapshot.data ?? 0.0;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  LinearProgressIndicator(
-                    value: progress,
-                    color: const Color(0xFFFFD700),
-                    backgroundColor: Colors.white12,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Downloading $restoredCount of ${selectedFiles.length} file(s)...',
-                    style: const TextStyle(color: Colors.white70),
-                    textAlign: TextAlign.center,
-                  ),
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-    );
-
-    try {
-      for (int i = 0; i < selectedFiles.length; i++) {
-        final file = selectedFiles[i];
-        if (file.id != null && file.name != null) {
-          await widget.vaultService.restoreEncryptedBackup(
-            password: widget.password,
-            driveFileId: file.id!,
-            fileName: file.name!,
-            driveService: widget.driveService,
-          );
-          restoredCount++;
-          await Future.delayed(const Duration(milliseconds: 10));
-          progressStream.add((i + 1) / selectedFiles.length);
-        }
+    final names = <String>{
+      for (final f in _cloudFiles)
+        if (f.name != null && _selectedIds.contains(f.id)) f.name!,
+    };
+    if (names.isEmpty) return;
+    if (_indexes.isEmpty) {
+      if (!await ask(context, 'Recover without an index?',
+          'Original names and folders are unavailable. Use the current password and recover these items as encrypted object names?',
+          'Recover files') || !mounted) {
+        return;
       }
-      _update(() => _statusMessage = 'Successfully restored $restoredCount backup(s) to Vault!');
-    } catch (e) {
-      _update(() => _statusMessage = 'Restore error: $e');
-    } finally {
-      progressStream.close();
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-      _update(() {
-        _selectedIds.clear();
-        _isSelectionMode = false;
-      });
+      _update(() => _isLoading = true);
+      try {
+        var count = 0;
+        for (final file in _cloudFiles.where((f) => _selectedIds.contains(f.id))) {
+          if (!mounted) return;
+          await widget.vaultService.restoreEncryptedBackup(password: widget.password,
+              driveFileId: file.id!, fileName: file.name!, driveService: widget.driveService);
+          count++;
+          _update(() => _statusMessage = 'Recovered $count of ${names.length} files');
+        }
+      } catch (error) {
+        _update(() => _statusMessage = friendly(error));
+      } finally {
+        _update(() { _isLoading = false; _selectedIds.clear(); _isSelectionMode = false; });
+      }
+      return;
     }
+    await _restoreFullVaultStructureAndFiles(initial: names);
   }
 
   Future<void> _batchDeleteCloudBackups() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Delete Cloud Backups?'),
-        content: Text('Are you sure you want to delete ${_selectedIds.length} cloud backup(s) from Google Drive?'),
+        content: Text('Delete ${_selectedIds.length} files from Drive? This may break several backups permanently.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            style: TextButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
             child: const Text('Delete All'),
           ),
         ],
@@ -610,7 +731,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         await _loadCloudBackups();
         _update(() => _statusMessage = 'Deleted selected cloud backups.');
       } catch (e) {
-        _update(() => _statusMessage = 'Delete error: $e');
+        _update(() => _statusMessage = friendly(e));
       } finally {
         _update(() => _isLoading = false);
       }
@@ -621,13 +742,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.delete_forever, color: Colors.redAccent),
-            SizedBox(width: 10),
-            Expanded(
+            Icon(Icons.delete_forever, color: Theme.of(context).colorScheme.error),
+            const SizedBox(width: 10),
+            const Expanded(
               child: Text(
                 'Wipe All Cloud Backups?',
                 overflow: TextOverflow.ellipsis,
@@ -635,19 +756,19 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
             ),
           ],
         ),
-        content: const SingleChildScrollView(
+        content: SingleChildScrollView(
           child: Text(
             'This will permanently delete all encrypted files and the vault database backup from your Google Drive appDataFolder.',
-            style: TextStyle(color: Colors.white70),
+            style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Wipe Everything'),
           ),
@@ -675,13 +796,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E1E1E),
+          backgroundColor: Theme.of(context).colorScheme.surface,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.delete_forever, color: Colors.redAccent),
-              SizedBox(width: 10),
-              Expanded(
+              Icon(Icons.delete_forever, color: Theme.of(context).colorScheme.error),
+              const SizedBox(width: 10),
+              const Expanded(
                 child: Text(
                   'Wiping Cloud Data...',
                   overflow: TextOverflow.ellipsis,
@@ -702,13 +823,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                   children: [
                     LinearProgressIndicator(
                       value: progress,
-                      color: Colors.redAccent,
-                      backgroundColor: Colors.white12,
+                      color: Theme.of(context).colorScheme.error,
+                      backgroundColor: Theme.of(context).colorScheme.outlineVariant,
                     ),
                     const SizedBox(height: 16),
                     Text(
                       'Deleted $deleted of $total cloud item(s)...',
-                      style: const TextStyle(color: Colors.white70),
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                       textAlign: TextAlign.center,
                     ),
                   ],
@@ -731,7 +852,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
           },
         );
       } catch (e) {
-        _update(() => _statusMessage = 'Wipe error: $e');
+        _update(() => _statusMessage = friendly(e));
       } finally {
         if (mounted) Navigator.of(context, rootNavigator: true).pop();
       }
@@ -744,10 +865,10 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _syncLocalVaultToCloud() async {
-    final localFiles = await widget.vaultService.getAllActiveFiles();
+    final localCount = await widget.vaultService.activeCount();
 
     if (!mounted) return;
-    if (localFiles.isEmpty) {
+    if (localCount == 0) {
       _update(() => _statusMessage = 'Vault is empty. No files to sync.');
       return;
     }
@@ -759,34 +880,34 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         final cloudFiles = await widget.driveService.listEncryptedBackups();
         final blobsOnly = cloudFiles.where((f) => !DriveService.isIndex(f.name)).toList();
 
-        if (blobsOnly.length > localFiles.length) {
+        if (blobsOnly.length > localCount) {
           if (!mounted) return;
           final confirmOverwrite = await showDialog<bool>(
             context: context,
             builder: (ctx) => AlertDialog(
-              backgroundColor: const Color(0xFF1E1E1E),
+              backgroundColor: Theme.of(context).colorScheme.surface,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-              title: const Row(
+              title: Row(
                 children: [
-                  Icon(Icons.warning_amber_rounded, color: Colors.amber),
-                  SizedBox(width: 10),
-                  Expanded(
+                  Icon(Icons.warning_amber_rounded, color: Theme.of(context).colorScheme.primary),
+                  const SizedBox(width: 10),
+                  const Expanded(
                     child: Text('Cloud Backup Detected!'),
                   ),
                 ],
               ),
               content: Text(
-                'Google Drive already contains ${blobsOnly.length} file backups, but your current local vault only has ${localFiles.length} item(s).\n\n'
+                'Google Drive already contains ${blobsOnly.length} file backups, but your current local vault only has $localCount item(s).\n\n'
                 'Sync will create a new snapshot of local items. Older indexes remain available. Restore first to include missing files.',
-                style: const TextStyle(color: Colors.white70),
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(ctx, false),
-                  child: const Text('Cancel & Restore First', style: TextStyle(color: Color(0xFFFFD700))),
+                  child: Text('Cancel & Restore First', style: TextStyle(color: Theme.of(context).colorScheme.primary)),
                 ),
                 ElevatedButton(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+                  style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError),
                   onPressed: () => Navigator.pop(ctx, true),
                   child: const Text('Proceed Sync'),
                 ),
@@ -797,7 +918,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
           if (confirmOverwrite != true) return;
         }
       } catch (e) {
-        if (mounted) _update(() => _statusMessage = 'Could not check cloud backup: $e');
+        if (mounted) _update(() => _statusMessage = friendly(e));
         return;
       }
     }
@@ -813,13 +934,13 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.cloud_upload, color: Color(0xFFFFD700)),
-            SizedBox(width: 10),
-            Expanded(
+            Icon(Icons.cloud_upload, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 10),
+            const Expanded(
               child: Text(
                 'Syncing Vault...',
                 overflow: TextOverflow.ellipsis,
@@ -837,15 +958,17 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _TransferActions(widget.vaultService.backups),
-                  LinearProgressIndicator(
+                ValueListenableBuilder<String>(valueListenable: widget.vaultService.backups.activity,
+                    builder: (_, message, child) => Text(message, maxLines: 2, overflow: TextOverflow.ellipsis)),
+                LinearProgressIndicator(
                     value: progress,
-                    color: const Color(0xFFFFD700),
-                    backgroundColor: Colors.white12,
+                    color: Theme.of(context).colorScheme.primary,
+                    backgroundColor: Theme.of(context).colorScheme.outlineVariant,
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    'Uploaded: $uploadedCount | Skipped: $skippedCount\nProgress: $processedCount of ${localFiles.length} file(s)',
-                    style: const TextStyle(color: Colors.white70),
+                    'Uploaded: $uploadedCount | Skipped: $skippedCount\nProgress: $processedCount of $localCount file(s)',
+                    style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                     textAlign: TextAlign.center,
                   ),
                 ],
@@ -879,7 +1002,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         await _handleSignOut();
         _update(() => _statusMessage = 'Google session expired. Please connect again.');
       } else {
-        _update(() => _statusMessage = 'Sync error: $e');
+        _update(() => _statusMessage = friendly(e));
       }
     } finally {
       progressStream.close();
@@ -888,12 +1011,17 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 
   Future<void> _deleteCloudBackup(String fileId) async {
+    if (_isLoading || !await ask(context, 'Delete from Drive?',
+        'This cannot be undone. Multiple backups can become impossible to restore.',
+        'Delete permanently') || !mounted) {
+      return;
+    }
     _update(() => _isLoading = true);
     try {
       await widget.driveService.deleteBackup(fileId);
       await _loadCloudBackups();
     } catch (e) {
-      _update(() => _statusMessage = 'Failed to delete backup: $e');
+      _update(() => _statusMessage = friendly(e));
     } finally {
       _update(() => _isLoading = false);
     }
@@ -907,12 +1035,12 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isSignedIn = widget.driveService.isSignedIn;
+    final isSignedIn = !widget.localOnly && widget.driveService.isSignedIn;
     final isAllSelected = _cloudFiles.isNotEmpty && _selectedIds.length == _cloudFiles.length;
 
     return Scaffold(
       appBar: AppBar(
-        title: _isSelectionMode ? Text('${_selectedIds.length} Selected') : const Text('Google Drive Backups'),
+        title: _isSelectionMode ? Text('${_selectedIds.length} Selected') : const Text('Backups'),
         actions: _isSelectionMode
             ? [
                 IconButton(
@@ -921,12 +1049,12 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                   onPressed: _toggleSelectAll,
                 ),
                 IconButton(
-                  icon: const Icon(Icons.download, color: Color(0xFFFFD700)),
+                  icon: Icon(Icons.download, color: Theme.of(context).colorScheme.primary),
                   tooltip: 'Restore Selected Backups',
                   onPressed: _batchRestoreCloudBackups,
                 ),
                 IconButton(
-                  icon: const Icon(Icons.delete, color: Colors.redAccent),
+                  icon: Icon(Icons.delete, color: Theme.of(context).colorScheme.error),
                   tooltip: 'Delete Selected Backups',
                   onPressed: _batchDeleteCloudBackups,
                 ),
@@ -942,7 +1070,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                 if (isSignedIn)
                   IconButton(
                     icon: const Icon(Icons.refresh),
-                    onPressed: _loadCloudBackups,
+                    onPressed: _isLoading ? null : _loadCloudBackups,
                   ),
               ],
       ),
@@ -951,19 +1079,32 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (isSignedIn) LibrarySummary(service: widget.vaultService, expanded: true,
+              revision: (_summaryRevision, _indexes.firstOrNull?.id), retry: _isLoading ? null : _syncLocalVaultToCloud),
+            ValueListenableBuilder<String>(valueListenable: widget.vaultService.backups.activity,
+                builder: (_, message, child) => message.isEmpty ? const SizedBox.shrink() : Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(children: [const LinearProgressIndicator(), Text(message),
+                    if (_isLoading) _TransferActions(widget.vaultService.backups)]))),
+            if (_statusMessage != null) Card(child: Padding(padding: const EdgeInsets.all(12), child: Text(_statusMessage!))),
+            if (_signInCode != null && !isSignedIn)
+              ExpansionTile(title: const Text('Technical details'), children: [Text(_signInCode!)]),
+            if (widget.localOnly) const Padding(padding: EdgeInsets.only(bottom: 16), child: Text(
+              'This vault uses local backups. Keep a copy off your phone and remember the password used at export.')),
+            if (!widget.localOnly) ...[
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surface,
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.white12),
+                border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
               ),
               child: Row(
                 children: [
                   Icon(
                     isSignedIn ? Icons.cloud_done : Icons.cloud_off,
                     size: 40,
-                    color: isSignedIn ? const Color(0xFFFFD700) : Colors.white38,
+                    color: isSignedIn ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 16),
                   Expanded(
@@ -977,9 +1118,9 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                           style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                         ),
                         const SizedBox(height: 4),
-                        const Text(
-                          'Zero-Knowledge: Encrypted binary blobs are stored in appDataFolder.',
-                          style: TextStyle(fontSize: 12, color: Colors.white60),
+                        Text(
+                          'Files are encrypted before they are sent to Drive.',
+                          style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
                         ),
                       ],
                     ),
@@ -1004,60 +1145,60 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
               Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF1E2A1E),
+                  color: Theme.of(context).colorScheme.surfaceContainer,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFFFFD700).withOpacity(0.6), width: 1.5),
+                  border: Border.all(color: Theme.of(context).colorScheme.primary.withOpacity(0.6), width: 1.5),
                 ),
                 child: Column(
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    Wrap(spacing: 12, runSpacing: 10,
+                      alignment: WrapAlignment.spaceBetween,
                       children: [
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
+                            Text(
                               'Cloud Storage Used',
-                              style: TextStyle(fontSize: 13, color: Colors.white60),
+                              style: TextStyle(fontSize: 13, color: Theme.of(context).colorScheme.onSurfaceVariant),
                             ),
                             const SizedBox(height: 4),
                             Text(
                               _formatSize(_totalStorageBytes),
-                              style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFFFFD700)),
+                              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.primary),
                             ),
                           ],
                         ),
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            const Text(
-                              'Total Items Synced',
-                              style: TextStyle(fontSize: 13, color: Colors.white60),
+                            Text(
+                              'Stored files',
+                              style: TextStyle(fontSize: 13, color: Theme.of(context).colorScheme.onSurfaceVariant),
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '${_cloudFiles.length} Blobs',
-                              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
+                              '${_cloudFiles.length} files',
+                              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.onSurface),
                             ),
                           ],
                         ),
                       ],
                     ),
-                    const Divider(height: 32, color: Colors.white12),
+                    Divider(height: 32, color: Theme.of(context).colorScheme.outlineVariant),
                     Row(
                       children: [
                         Icon(
                           _hasDatabaseBackup ? Icons.check_circle : Icons.warning_amber_rounded,
-                          color: _hasDatabaseBackup ? Colors.greenAccent : Colors.amber,
+                          color: _hasDatabaseBackup ? Theme.of(context).colorScheme.tertiary : Theme.of(context).colorScheme.primary,
                           size: 20,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             _hasDatabaseBackup
-                                ? '${_indexes.length} backup indexes • ${_indexes.first.modifiedTime?.toLocal().toString().split('.').first ?? 'Unknown date'}'
+                                ? '${_indexes.length} backups • ${_indexes.first.modifiedTime?.toLocal().toString().split('.').first ?? 'Unknown date'}'
                                 : 'Folder Structure Backup Missing (Sync to upload)',
-                            style: TextStyle(fontSize: 12, color: Colors.white.withOpacity(0.8)),
+                            style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
                           ),
                         ),
                       ],
@@ -1066,13 +1207,12 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
+                LayoutBuilder(builder: (context, constraints) {
+                  final buttons = <Widget>[
+                    ElevatedButton.icon(
                       onPressed: _isLoading ? null : _syncLocalVaultToCloud,
                       icon: const Icon(Icons.cloud_upload),
-                      label: const Text('Sync Vault'),
+                      label: const Text('Back up now'),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFFFFD700),
                         foregroundColor: Colors.black,
@@ -1080,23 +1220,29 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ElevatedButton.icon(
+
+                    ElevatedButton.icon(
                       onPressed: _isLoading || !_hasDatabaseBackup ? null : _restoreFullVaultStructureAndFiles,
                       icon: const Icon(Icons.settings_backup_restore),
-                      label: const Text('Restore Vault'),
+                      label: const Text('Restore files'),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _hasDatabaseBackup ? Colors.white12 : Colors.white10,
-                        foregroundColor: _hasDatabaseBackup ? Colors.white : Colors.white38,
+                        backgroundColor: Theme.of(context).colorScheme.secondaryContainer,
+                        foregroundColor: Theme.of(context).colorScheme.onSecondaryContainer,
                         padding: const EdgeInsets.symmetric(vertical: 14),
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
                     ),
-                  ),
-                ],
-              ),
+
+                  ];
+                  if (constraints.maxWidth < 360 || MediaQuery.textScalerOf(context).scale(16) > 20) {
+                    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      buttons.first, const SizedBox(height: 12), buttons.last,
+                    ]);
+                  }
+                  return Row(children: [
+                    Expanded(child: buttons.first), const SizedBox(width: 12), Expanded(child: buttons.last),
+                  ]);
+                }),
               const SizedBox(height: 12),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -1119,7 +1265,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                   trailing: IconButton(tooltip: 'Refresh queue', onPressed: _checkQueue, icon: const Icon(Icons.refresh)),
                 ),
                 Wrap(children: [
-                  TextButton(onPressed: _isLoading ? null : _queueUpload, child: const Text('Queue backup')),
+                  TextButton(onPressed: _isLoading ? null : _queueUpload, child: const Text('Back up in background')),
                   if (_queueStatus.isNotEmpty)
                     TextButton(onPressed: () async {
                       await _channel.invokeMethod<void>('cancelQueue');
@@ -1152,14 +1298,14 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                 children: [
                   OutlinedButton.icon(
                     onPressed: _isLoading ? null : _handleSignOut,
-                    icon: const Icon(Icons.logout, size: 18, color: Colors.white60),
-                    label: const Text('Disconnect Account', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                    icon: Icon(Icons.logout, size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                    label: Text('Disconnect Account', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12)),
                   ),
                   if (_showWipeCloudButton)
                     TextButton.icon(
                       onPressed: _isLoading ? null : _wipeAllCloudDataConfirm,
-                      icon: const Icon(Icons.delete_forever, size: 18, color: Colors.redAccent),
-                      label: const Text('Wipe Cloud Data', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
+                      icon: Icon(Icons.delete_forever, size: 18, color: Theme.of(context).colorScheme.error),
+                      label: Text('Delete all cloud backups', style: TextStyle(color: Theme.of(context).colorScheme.error, fontSize: 12)),
                     ),
                 ],
               ),
@@ -1167,41 +1313,29 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
             if (_indexes.length > 1 && isSignedIn)
               TextButton(onPressed: _isLoading ? null : _manageIndexes, child: const Text('Manage backup history')),
             const Divider(),
+            ],
             const Text('Portable encrypted backup', style: TextStyle(fontWeight: FontWeight.bold)),
             Wrap(spacing: 12, children: [
-              OutlinedButton(onPressed: _isLoading ? null : () => _portable(true), child: const Text('Export .vvpk')),
-              OutlinedButton(onPressed: _isLoading ? null : () => _portable(false), child: const Text('Restore archive')),
+              OutlinedButton(onPressed: _isLoading ? null : () => _portable(true), child: const Text('Save encrypted backup')),
+              OutlinedButton.icon(onPressed: _isLoading ? null : _checkIntegrity,
+                icon: const Icon(Icons.health_and_safety_outlined), label: const Text('Check vault integrity')),
+              OutlinedButton(onPressed: _isLoading ? null : () => _portable(false), child: const Text('Restore from file')),
             ]),
-            if (_statusMessage != null) ...[
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.amber.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.amber.withOpacity(0.5)),
-                ),
-                child: Text(
-                  _statusMessage!,
-                  style: const TextStyle(color: Colors.amber, fontSize: 13),
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            ],
+
             const SizedBox(height: 24),
             if (isSignedIn && _cloudFiles.isNotEmpty)
               Card(
                 color: Theme.of(context).colorScheme.surface,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
-                  side: const BorderSide(color: Colors.white12),
+                  side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
                 ),
                 child: ExpansionTile(
                   title: Text(
-                    'Advanced: Inspect Encrypted Blobs (${_cloudFiles.length})',
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white70),
+                    'Advanced: Encrypted files (${_cloudFiles.length})',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.onSurfaceVariant),
                   ),
-                  subtitle: const Text('Raw hash files stored on Google Drive', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                  subtitle: Text('Deleting shared files can break older backups', style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
                   children: [
                     SizedBox(
                       height: 350,
@@ -1218,7 +1352,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                               _toggleSelection(file.id);
                             }
                           },
-                          leading: const Icon(Icons.lock_clock, color: Color(0xFFFFD700), size: 20),
+                          leading: Icon(Icons.lock_clock, color: Theme.of(context).colorScheme.primary, size: 20),
                           title: Text(file.name ?? 'Encrypted Blob', style: const TextStyle(fontSize: 13)),
                           subtitle: Text(
                             'Size: ${file.size != null ? (int.parse(file.size!) / 1024).toStringAsFixed(1) : 0} KB',
@@ -1232,8 +1366,8 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
                                   onChanged: (_) => _toggleSelection(file.id),
                                 )
                               : IconButton(
-                                  icon: const Icon(Icons.delete, color: Colors.redAccent, size: 20),
-                                  tooltip: 'Delete Blob',
+                                  icon: Icon(Icons.delete, color: Theme.of(context).colorScheme.error, size: 20),
+                                  tooltip: 'Delete from Drive',
                                   onPressed: () => _deleteCloudBackup(file.id!),
                                 ),
                         );

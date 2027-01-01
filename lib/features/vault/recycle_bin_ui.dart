@@ -1,3 +1,4 @@
+import '../../experience.dart';
 import 'package:flutter/material.dart';
 import '../../models/vault_file.dart';
 import '../../models/vault_folder.dart';
@@ -81,7 +82,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
         await _loadTrash();
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Operation incomplete. $error')),
+            SnackBar(content: Text(friendly(error))),
           );
         }
       }
@@ -103,31 +104,41 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     }
   }
 
-  Future<void> _batchDeletePermanently() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text('Delete Permanently?'),
-        content: Text('Are you sure you want to permanently delete ${_selectedIds.length} file(s)? Connected Drive copies will also be deleted.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete All'),
-          ),
-        ],
-      ),
-    );
+  String _expiry(DateTime? date) {
+    if (date == null) return 'In recycle bin';
+    final days = (date.add(const Duration(days: 30)).difference(DateTime.now()).inSeconds / 86400).ceil().clamp(0,30);
+    return '$days days until automatic removal';
+  }
 
-    if (confirmed == true) {
-      for (var file in _trashFiles) {
-        if (file.id != null && _selectedIds.contains(file.id)) {
-          if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: widget.driveService))) return;
+  Future<bool?> _deleteScope(String name) async {
+    final email = widget.driveService?.currentUser?.email;
+    final cloud = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      scrollable: true, title: const Text('Delete permanently?'),
+      content: Text('$name\n\n${"This cannot be undone."}'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        if (email != null) TextButton(onPressed: () => Navigator.pop(ctx,true),
+            child: const Text('Device and Drive…')),
+        FilledButton(onPressed: () => Navigator.pop(ctx,false),
+            child: const Text('This device only')),
+      ],
+    ));
+    if (cloud != true || !mounted) return cloud;
+    if (!await ask(context, 'Also delete from Drive?',
+        'Removing shared files from $email can break multiple older backups.',
+        'Delete both copies')) {
+      return null;
+    }
+    if (widget.driveService?.currentUser?.email != email) return null;
+    return true;
+  }
+
+  Future<void> _batchDeletePermanently() async {
+    final scope = await _deleteScope('${_selectedIds.length} files');
+    if (scope != null && mounted) {
+      for (final file in _trashFiles) {
+        if (_selectedIds.contains(file.id)) {
+      if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: scope ? widget.driveService : null))) return;
         }
       }
       await _loadTrash();
@@ -138,16 +149,16 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         title: const Text('Empty Recycle Bin?'),
         content: const Text('Are you sure you want to permanently delete ALL local items in the Recycle Bin? Drive backups are kept. This action cannot be undone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            child: Text('Cancel', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
           ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+            style: ElevatedButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Empty Recycle Bin'),
           ),
@@ -167,13 +178,13 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E1E1E),
+          backgroundColor: Theme.of(context).colorScheme.surface,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.delete_sweep, color: Colors.redAccent),
-              SizedBox(width: 10),
-              Expanded(
+              Icon(Icons.delete_sweep, color: Theme.of(context).colorScheme.error),
+              const SizedBox(width: 10),
+              const Expanded(
                 child: Text('Emptying Recycle Bin...', overflow: TextOverflow.ellipsis),
               ),
             ],
@@ -191,13 +202,13 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                   children: [
                     LinearProgressIndicator(
                       value: progress,
-                      color: Colors.redAccent,
-                      backgroundColor: Colors.white12,
+                      color: Theme.of(context).colorScheme.error,
+                      backgroundColor: Theme.of(context).colorScheme.outlineVariant,
                     ),
                     const SizedBox(height: 16),
                     Text(
                       'Permanently deleting $processed of $total item(s)...',
-                      style: const TextStyle(color: Colors.white70),
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                       textAlign: TextAlign.center,
                     ),
                   ],
@@ -226,7 +237,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Error emptying trash: $e')),
+            SnackBar(content: Text(friendly(e))),
           );
         }
       } finally {
@@ -246,28 +257,10 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   }
 
   Future<void> _deleteFolderPermanently(VaultFolder folder) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        title: Text('Permanently Delete "${folder.name}"?'),
-        content: const Text('This deletes the folder and all nested files, including matching backups on the connected Drive account. Older snapshots may become incomplete.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete Permanently'),
-          ),
-        ],
-      ),
-    );
+    final scope = await _deleteScope('${folder.name} • including all contents');
+    if (scope != null && mounted) {
 
-    if (confirmed == true) {
-      if (!await _perform(() => widget.vaultService.deleteFolderPermanently(folder, driveService: widget.driveService))) return;
+      if (!await _perform(() => widget.vaultService.deleteFolderPermanently(folder, driveService: scope ? widget.driveService : null))) return;
       await _loadTrash();
     }
   }
@@ -283,28 +276,10 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   }
 
   Future<void> _deletePermanently(VaultFile file) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        title: const Text('Delete Permanently?'),
-        content: Text('Are you sure you want to permanently delete "${file.originalName}"? Connected Drive copies will also be deleted.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
+    final scope = await _deleteScope(file.originalName);
+    if (scope != null && mounted) {
 
-    if (confirmed == true) {
-      if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: widget.driveService))) return;
+      if (!await _perform(() => widget.vaultService.deletePermanently(file, driveService: scope ? widget.driveService : null))) return;
       await _loadTrash();
     }
   }
@@ -340,12 +315,12 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                   onPressed: _toggleSelectAll,
                 ),
                 IconButton(
-                  icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
+                  icon: Icon(Icons.restore, color: Theme.of(context).colorScheme.primary),
                   tooltip: 'Restore Selected',
                   onPressed: _batchRestore,
                 ),
                 IconButton(
-                  icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                  icon: Icon(Icons.delete_forever, color: Theme.of(context).colorScheme.error),
                   tooltip: 'Delete Selected Permanently',
                   onPressed: _batchDeletePermanently,
                 ),
@@ -360,7 +335,7 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
             : [
                 if (hasTrashItems)
                   IconButton(
-                    icon: const Icon(Icons.delete_sweep, color: Colors.redAccent),
+                    icon: Icon(Icons.delete_sweep, color: Theme.of(context).colorScheme.error),
                     tooltip: 'Empty Recycle Bin',
                     onPressed: _emptyAllTrash,
                   ),
@@ -371,47 +346,47 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
               ],
       ),
       body: _isLoading
-          ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)))
+          ? Center(child: CircularProgressIndicator(color: Theme.of(context).colorScheme.primary))
           : (_trashFolders.isEmpty && _trashFiles.isEmpty)
-              ? const Center(
+              ? Center(
                   child: Text(
                     'Recycle Bin is empty.',
-                    style: TextStyle(color: Colors.white54),
+                    style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                   ),
                 )
               : ListView(
                   padding: const EdgeInsets.all(12),
                   children: [
                     if (_trashFolders.isNotEmpty) ...[
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 8.0),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8.0),
                         child: Text(
                           'Deleted Folders',
-                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFFFD700)),
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.primary),
                         ),
                       ),
                       ..._trashFolders.map((folder) {
                         return Card(
-                          color: const Color(0xFF2A2A2A),
+                          color: Theme.of(context).colorScheme.surfaceContainerHighest,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
-                            side: const BorderSide(color: Color(0xFFFFD700), width: 1),
+                            side: BorderSide(color: Theme.of(context).colorScheme.primary, width: 1),
                           ),
                           margin: const EdgeInsets.only(bottom: 8),
                           child: ListTile(
-                            leading: const Icon(Icons.folder, color: Color(0xFFFFD700), size: 36),
+                            leading: Icon(Icons.folder, color: Theme.of(context).colorScheme.primary, size: 36),
                             title: Text(folder.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-                            subtitle: const Text('Folder in Recycle Bin', style: TextStyle(fontSize: 12, color: Colors.white54)),
+                            subtitle: Text(_expiry(folder.deletedAt), style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 IconButton(
-                                  icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
+                                  icon: Icon(Icons.restore, color: Theme.of(context).colorScheme.primary),
                                   tooltip: 'Restore Folder & Contents',
                                   onPressed: () => _restoreFolder(folder),
                                 ),
                                 IconButton(
-                                  icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                                  icon: Icon(Icons.delete_forever, color: Theme.of(context).colorScheme.error),
                                   tooltip: 'Delete Folder Permanently',
                                   onPressed: () => _deleteFolderPermanently(folder),
                                 ),
@@ -424,22 +399,22 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                     ],
                     if (_trashFiles.isNotEmpty) ...[
                       if (_trashFolders.isNotEmpty)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 8.0),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8.0),
                           child: Text(
                             'Deleted Files',
-                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white70),
+                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.onSurfaceVariant),
                           ),
                         ),
                       ..._trashFiles.map((file) {
                         final isSelected = _selectedIds.contains(file.id);
 
                         return Card(
-                          color: isSelected ? const Color(0xFF2A2A2A) : Theme.of(context).colorScheme.surface,
+                          color: isSelected ? Theme.of(context).colorScheme.surfaceContainerHighest : Theme.of(context).colorScheme.surface,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
                             side: BorderSide(
-                              color: isSelected ? const Color(0xFFFFD700) : Colors.transparent,
+                              color: isSelected ? Theme.of(context).colorScheme.primary : Colors.transparent,
                               width: 1.5,
                             ),
                           ),
@@ -453,12 +428,12 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                             },
                             leading: Icon(
                               _getCategoryIcon(file.category),
-                              color: const Color(0xFFFFD700),
+                              color: Theme.of(context).colorScheme.primary,
                             ),
                             title: Text(file.originalName),
                             subtitle: Text(
-                              'Deleted: ${file.deletedAt != null ? file.deletedAt.toString().split('.')[0] : 'Recently'}',
-                              style: const TextStyle(fontSize: 12, color: Colors.white54),
+                              _expiry(file.deletedAt),
+                              style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
                             ),
                             trailing: _isSelectionMode
                                 ? Checkbox(
@@ -471,12 +446,12 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       IconButton(
-                                        icon: const Icon(Icons.restore, color: Color(0xFFFFD700)),
+                                        icon: Icon(Icons.restore, color: Theme.of(context).colorScheme.primary),
                                         tooltip: 'Restore to Vault',
                                         onPressed: () => _restoreFile(file),
                                       ),
                                       IconButton(
-                                        icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                                        icon: Icon(Icons.delete_forever, color: Theme.of(context).colorScheme.error),
                                         tooltip: 'Delete Permanently',
                                         onPressed: () => _deletePermanently(file),
                                       ),

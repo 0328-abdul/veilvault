@@ -27,7 +27,9 @@ class VaultFile {
     this.folderId,
   });
 
-  VaultFileCategory get category {
+  VaultFileCategory get category => categoryFor(originalName, isVideo);
+
+  static VaultFileCategory categoryFor(String originalName, bool isVideo) {
     final parts = originalName.split('.');
     if (parts.length < 2) return isVideo ? VaultFileCategory.video : VaultFileCategory.other;
     final ext = parts.last.toLowerCase();

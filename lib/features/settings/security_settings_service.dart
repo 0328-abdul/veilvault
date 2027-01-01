@@ -12,6 +12,14 @@ class SecuritySettingsService {
 
   bool isIntentionalBackground = false;
 
+  // A picker may defer immediate locking once, never indefinitely.
+  int takeBackgroundDelay() {
+    final picker = isIntentionalBackground;
+    isIntentionalBackground = false;
+    if (!picker) return lockDelay;
+    return lockDelay == 0 || lockDelay > 60 ? 60 : lockDelay;
+  }
+
   SecuritySettingsService({FlutterSecureStorage? storage})
       : _storage = storage ?? const FlutterSecureStorage();
 
@@ -96,7 +104,7 @@ class SecuritySettingsService {
 
   Future<bool> isWipeCloudDataVisible() async {
     final value = await _storage.read(key: _keyShowWipeCloudData);
-    if (value == null) return true; // Default to visible
+    if (value == null) return false; // Cloud wipe is opt-in.
     return value == 'true';
   }
 

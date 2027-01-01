@@ -13,6 +13,7 @@ import 'package:veilvault/features/cloud_sync/portable_backup.dart';
 import 'package:veilvault/features/auth/auth_service.dart';
 import 'package:veilvault/features/cryptography/file_encryptor.dart';
 import 'package:veilvault/features/vault/vault_repository.dart';
+import 'package:veilvault/features/vault/vault_db.dart';
 import 'package:veilvault/features/vault/vault_service.dart';
 
 class MemoryDrive extends Fake implements DriveService {
@@ -39,6 +40,10 @@ class MemoryDrive extends Fake implements DriveService {
   }
 
   @override
+  Future<void> downloadListed(drive.File entry, File destination) =>
+      downloadEncryptedFile(fileId: entry.id!, destinationFile: destination);
+
+  @override
   Future<void> downloadEncryptedFile({required String fileId, required File destinationFile}) async {
     await destinationFile.writeAsBytes(payloads[fileId]!);
   }
@@ -48,16 +53,24 @@ void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('Authenticated multi-chunk backup, failed recovery and safe merge', (tester) async {
-    final repo = VaultRepository();
-    final db = await repo.database.database;
-    expect(db.path, contains('com.example.veilvault.integration'));
+    expect(await getDatabasesPath(), contains('com.example.veilvault.integration'));
+    final store = await VaultDatabase.inMemory();
+    addTearDown(store.close);
+    final repo = VaultRepository(db: store);
+    final db = await store.database;
     expect(await repo.getAllActiveFiles(), isEmpty);
     final cipher = FileEncryptor(await SodiumSumoInit.init());
     final service = VaultService(cipher, repo);
     final cloud = MemoryDrive();
     const password = 'integration test only';
-    final auth = AuthService(sodium: cipher.sodium);
-    if (!await auth.isVaultInitialized()) await auth.setupMasterPassword(password);
+    final auth = AuthService(sodium: cipher.sodium, database: store);
+    final slot = 'fixture_${DateTime.now().microsecondsSinceEpoch}';
+    await db.insert('vault_state', {'name': 'credentials', 'value': slot});
+    await auth.prepareCredential(password, slot);
+    addTearDown(() async {
+      final active = await store.credentialSlot();
+      if (active == slot || active.startsWith('credential_')) await auth.removeCredential(active);
+    });
     expect(await auth.verifyPassword(password), isTrue);
     final dir = await service.createImportDirectory();
     final input = File(p.join(dir.path, 'private-example.jpg'));
@@ -68,6 +81,8 @@ void main() {
         inputFile: input, password: password, folderId: folder.id);
     await service.backups.sync(cloud, password, cancelled: () => false, progress: (_, __, ___) {});
     expect(cloud.entries.length, 2);
+    await service.rotation.unlock(password);
+    expect(cipher.contentKey, isNull);
     expect(cloud.entries.last.name, DriveService.indexName);
     expect(utf8.decode(cloud.payloads['1']!, allowMalformed: true), isNot(contains('private-example')));
     // The previous release uploaded a raw SQLite index. Build that layout
@@ -102,6 +117,14 @@ void main() {
     final output = await service.decryptForViewing(vaultFile: recovered, password: password);
     expect(sha256.convert(await output.readAsBytes()), sha256.convert(bytes));
     await service.secureCleanup(output);
+    final damaged = (await repo.getLocalEncryptedFile(recovered))!;
+    await damaged.writeAsBytes([1, 2, 3]);
+    payload[80] ^= 1;
+    await expectLater(recover(password), throwsA(anything));
+    expect(await damaged.readAsBytes(), [1, 2, 3]);
+    payload[80] ^= 1;
+    await recover(password);
+    expect(await damaged.readAsBytes(), orderedEquals(payload));
     final matches = await service.gallery.duplicates(password, () => false);
     expect(matches, hasLength(2));
     await service.gallery.favorite(recovered);
@@ -123,6 +146,8 @@ void main() {
     expect(await auth.verifyPassword(password), isFalse);
     final newFiles = await repo.getAllActiveFiles();
     for (final item in newFiles) {
+      final rotated = (await repo.getLocalEncryptedFile(item))!;
+      expect(await rotated.openRead(0, 1).first, [FileEncryptor.mediaVersion]);
       final plain = await service.decryptForViewing(vaultFile: item, password: next);
       expect(sha256.convert(await plain.readAsBytes()), sha256.convert(bytes));
       await service.secureCleanup(plain);
@@ -130,9 +155,33 @@ void main() {
     }
     await service.backups.restore(driveService: portable, password: next, backupPassword: password);
     expect(await repo.getAllActiveFiles(), hasLength(2));
+    final before = await repo.getAllActiveFiles();
+    final snapshot = File(p.join(dir.path, 'version3.vvpk'));
+    await service.backups.exportPortable(next, () => false, (archive) async {
+      await archive.copy(snapshot.path);
+    });
+    const updated = 'another test password';
+    await service.rotation.change(auth, next, updated, () => false, (_, __) {},
+        rotateMedia: false);
+    expect(await auth.verifyPassword(updated), isTrue);
+    expect(await auth.verifyPassword(next), isFalse);
+    final reopened = VaultService(FileEncryptor(cipher.sodium), repo);
+    await reopened.rotation.unlock(updated);
+    expect((await repo.getAllActiveFiles()).map((e) => e.encryptedFileName),
+        unorderedEquals(before.map((e) => e.encryptedFileName)));
+    for (final item in before) {
+      final plain = await reopened.decryptForViewing(vaultFile: item, password: updated);
+      expect(sha256.convert(await plain.readAsBytes()), sha256.convert(bytes));
+      await reopened.secureCleanup(plain);
+      await repo.deleteFilePermanently(item);
+    }
+    await reopened.backups.restore(driveService: PortableBackup(snapshot),
+        password: updated, backupPassword: next);
+    expect(await repo.getAllActiveFiles(), hasLength(2));
     for (final item in await repo.getAllActiveFiles()) {
       await repo.deleteFilePermanently(item);
     }
+    await repo.deleteFolder(folder.id!);
     await repo.deleteFolderPermanently(folder);
     await dir.delete(recursive: true);
   });

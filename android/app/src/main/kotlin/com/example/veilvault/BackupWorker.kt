@@ -34,7 +34,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
         }
 
         @Synchronized
-        fun enqueue(ctx: Context, account: String, descriptor: String, path: String,
+        fun enqueue(ctx: Context, account: String, count: Int, path: String,
                     wifi: Boolean, charging: Boolean) {
             require(account.isNotBlank())
             val source = File(path).canonicalFile
@@ -46,12 +46,13 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             check(dir.mkdirs())
             try {
                 source.copyTo(File(dir, INDEX))
-                File(dir, "entries").writeText(descriptor)
+                require(count > 0)
+                File(source.parentFile, "queue.jsonl").copyTo(File(dir, "queue.jsonl"))
                 val constraints = Constraints.Builder()
                     .setRequiredNetworkType(if (wifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
                     .setRequiresCharging(charging).build()
                 val task = OneTimeWorkRequest.Builder(BackupWorker::class.java)
-                    .setInputData(Data.Builder().putString("id", token).putString("account", account).putBoolean("wifi", wifi).build())
+                    .setInputData(Data.Builder().putString("id", token).putString("account", account).putBoolean("wifi", wifi).putInt("count", count).build())
                     .setConstraints(constraints).build()
                 check(prefs.edit().putString("active", token).putString("message", "Queued").commit())
                 WorkManager.getInstance(ctx).enqueueUniqueWork(JOB, ExistingWorkPolicy.REPLACE, task).result.get()
@@ -88,7 +89,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             connectTimeout = 20000
             readTimeout = 60000
             requestMethod = method
-            doOutput = true
+            doOutput = method != "GET"
             setRequestProperty("Authorization", "Bearer $access")
         }
     }
@@ -158,24 +159,51 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
 
     // The worker has no Flutter engine. Record only the opaque file ID and
     // transfer time, using the same bounded history as the foreground sync.
-    private fun recordUpload(name: String) {
-        if (name == INDEX) return
-        val file = applicationContext.getDatabasePath("vault.db")
-        if (!file.isFile) return
-        try {
-            val date = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US)
-            date.timeZone = java.util.TimeZone.getTimeZone("UTC")
-            android.database.sqlite.SQLiteDatabase.openDatabase(
-                file.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
-            ).use { db ->
-                db.execSQL("INSERT INTO sync_log(blob, action, at) VALUES (?, ?, ?)",
-                    arrayOf(name, "Background upload verified", date.format(java.util.Date())))
-                db.execSQL("DELETE FROM sync_log WHERE id <= (SELECT max(id) - 10000 FROM sync_log)")
+
+
+    // Recheck even objects skipped during preparation. Only opaque names,
+    // lengths and hashes are needed while the vault is locked.
+    private fun verifyInventory(manifest: File, access: String, includeIndex: Boolean) {
+        val remaining = HashMap<String, Pair<Long, String>>()
+        manifest.bufferedReader().useLines { lines ->
+            lines.forEach { line ->
+                val item = JSONObject(line)
+                val name = item.getString("name")
+                if (includeIndex || name != INDEX) {
+                    remaining[name] = item.getLong("size") to item.getString("hash")
+                }
             }
-        } catch (_: android.database.sqlite.SQLiteException) {
-            // A history write must not trigger another upload.
         }
+        var page = ""
+        do {
+            val url = android.net.Uri.parse("https://www.googleapis.com/drive/v3/files").buildUpon()
+                .appendQueryParameter("spaces", "appDataFolder")
+                .appendQueryParameter("q", "trashed = false")
+                .appendQueryParameter("pageSize", "500")
+                .appendQueryParameter("fields", "nextPageToken,files(name,size,sha256Checksum)")
+                .apply { if (page.isNotEmpty()) appendQueryParameter("pageToken", page) }
+                .build()
+            val c = connection(url.toString(), access, "GET")
+            try {
+                if (c.responseCode == 401) GoogleAuthUtil.clearToken(applicationContext, access)
+                if (c.responseCode != 200) throw IOException("Drive verification unavailable")
+                val response = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                val files = response.getJSONArray("files")
+                for (i in 0 until files.length()) {
+                    val file = files.getJSONObject(i)
+                    val name = file.getString("name")
+                    val expected = remaining[name] ?: continue
+                    if (file.optLong("size", -1L) == expected.first &&
+                        file.optString("sha256Checksum") == expected.second) remaining.remove(name)
+                }
+                page = response.optString("nextPageToken")
+            } finally { c.disconnect() }
+        } while (page.isNotEmpty() && remaining.isNotEmpty())
+        checkNetwork()
+        if (remaining.isNotEmpty()) throw MissingBackupFiles()
     }
+
+    private class MissingBackupFiles : Exception()
 
     override fun doWork(): Result {
         val dir = folder(applicationContext, ticket)
@@ -183,26 +211,54 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             checkNetwork()
             val account = requireNotNull(GoogleSignIn.getLastSignedInAccount(applicationContext)?.account)
             val access = GoogleAuthUtil.getToken(applicationContext, account, AUTH)
-            val items = JSONArray(File(dir, "entries").readText())
             val root = File(applicationContext.applicationInfo.dataDir, "app_flutter/encrypted_vault")
-            for (i in prefs.getInt(ticket, 0) until items.length()) {
+            val start = prefs.getInt(ticket, 0)
+            val inventory = File(dir, "queue.jsonl")
+            val completeInventory = inventory.exists() && inventory.bufferedReader().use {
+                JSONObject(requireNotNull(it.readLine())).has("skip")
+            }
+            fun send(i: Int, total: Int, item: JSONObject) {
                 checkNetwork()
-                val item = items.getJSONObject(i)
                 val name = item.getString("name")
-                require(if (i == items.length() - 1) name == INDEX else name.matches(Regex("[a-zA-Z0-9_-]+[.]enc")))
+                require(if (i == total - 1) name == INDEX else name.matches(Regex("[a-zA-Z0-9_-]+[.]enc")))
+                if (name == INDEX && completeInventory) {
+                    prefs.edit().putString("message", "Checking all files on Drive").apply()
+                    verifyInventory(inventory, access, false)
+                }
+                if (name != INDEX && item.optBoolean("skip")) return
                 val file = if (name == INDEX) File(dir, name) else File(root, name)
-                prefs.edit().putString("message", "Uploading ${i + 1} of ${items.length()}").apply()
+                prefs.edit().putString("message", "Uploading ${i + 1} of $total").apply()
                 transfer(item, file, access, dir)
                 check(current())
                 check(prefs.edit().putInt(ticket, i + 1).commit())
                 File(dir, "session").delete()
-                recordUpload(name)
+
             }
+            val manifest = File(dir, "queue.jsonl")
+            if (manifest.exists()) {
+                val total = inputData.getInt("count", 0)
+                require(total > 0 && start in 0..total)
+                manifest.bufferedReader().use { reader ->
+                    for (i in 0 until total) {
+                        val line = requireNotNull(reader.readLine())
+                        if (i >= start) send(i, total, JSONObject(line))
+                    }
+                }
+            } else {
+                // Resume jobs created by the previous release.
+                val items = JSONArray(File(dir, "entries").readText())
+                for (i in start until items.length()) send(i, items.length(), items.getJSONObject(i))
+            }
+            if (completeInventory) verifyInventory(inventory, access, true)
             if (current()) {
-                prefs.edit().remove("active").remove(ticket).putString("message", "Background upload verified").commit()
+                prefs.edit().remove("active").remove(ticket).putString("message", if (completeInventory) "Background backup verified" else "Upload finished. Check backup health.").commit()
                 dir.deleteRecursively()
             }
             Result.success()
+        } catch (_: MissingBackupFiles) {
+            if (current()) prefs.edit().putString("message",
+                "Drive files are missing or changed. Clear the queue and back up again.").apply()
+            Result.failure()
         } catch (_: IOException) {
             if (current() && runAttemptCount < 12) {
                 prefs.edit().putString("message", "Waiting to resume upload").apply()

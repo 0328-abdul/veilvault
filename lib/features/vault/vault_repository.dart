@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 import '../../models/vault_file.dart';
 import '../../models/vault_folder.dart';
 import 'vault_db.dart';
+import 'cache_maintenance.dart';
 
 class VaultRepository {
   final VaultDatabase _db;
@@ -14,9 +15,12 @@ class VaultRepository {
 
   VaultRepository({VaultDatabase? db}) : _db = db ?? VaultDatabase.instance;
 
+  Directory? _documents;
+  Directory? _temporary;
+
   Future<String> get vaultDirectoryPath async {
-    final dir = await getApplicationDocumentsDirectory();
-    final vaultDir = Directory(p.join(dir.path, 'encrypted_vault'));
+    final dir = _documents ??= await getApplicationDocumentsDirectory();
+    final vaultDir = Directory(p.join(dir.path, 'encrypted_vault${_db.space}'));
     if (!await vaultDir.exists()) {
       await vaultDir.create(recursive: true);
     }
@@ -24,8 +28,8 @@ class VaultRepository {
   }
 
   Future<String> get tempDecryptedDirectoryPath async {
-    final dir = await getTemporaryDirectory();
-    final tempDir = Directory(p.join(dir.path, 'vault_temp'));
+    final dir = _temporary ??= await getTemporaryDirectory();
+    final tempDir = Directory(p.join(dir.path, 'vault_temp${_db.space}'));
     if (!await tempDir.exists()) {
       await tempDir.create(recursive: true);
     }
@@ -43,6 +47,7 @@ class VaultRepository {
     required String encryptedFileName,
     required int size,
     required bool isVideo,
+    String? checkpoint,
     int? folderId,
   }) async {
     final file = VaultFile(
@@ -56,18 +61,18 @@ class VaultRepository {
       folderId: folderId,
     );
 
-    return await _db.create(file);
+    return await _db.create(file, checkpoint: checkpoint);
   }
 
   // --- Folder Operations ---
 
-  Future<VaultFolder> createFolder(String name, {int? parentId}) async {
+  Future<VaultFolder> createFolder(String name, {int? parentId, String? checkpoint}) async {
     final folder = VaultFolder(
       name: name,
       parentId: parentId,
       createdAt: DateTime.now(),
     );
-    return await _db.createFolder(folder);
+    return await _db.createFolder(folder, checkpoint: checkpoint);
   }
 
   Future<List<VaultFolder>> getFolders({int? parentId}) async {
@@ -92,14 +97,26 @@ class VaultRepository {
     }
   }
 
-  Future<void> deleteFolderPermanently(VaultFolder folder) async {
-    if (folder.id != null) {
-      final files = await _db.getAllFilesByFolderRecursive(folder.id!);
-      for (var f in files) {
-        await deleteFilePermanently(f);
+  Future<List<String>> deleteFolderPermanently(VaultFolder folder) async {
+    if (folder.id == null) return [];
+    final names = await _db.deleteFolderPermanently(folder.id!);
+    final root = await vaultDirectoryPath;
+    final db = await _db.database;
+    final cleared = db.batch();
+    for (final name in names) {
+      if (p.basename(name) != name || !name.endsWith('.enc')) continue;
+      try {
+        for (final path in [p.join(root, name), p.join(root, 'thumbs', name)]) {
+          final file = File(path);
+          if (await file.exists()) await file.delete();
+        }
+        cleared.delete('rotation_cleanup', where: 'name = ?', whereArgs: [name]);
+      } on FileSystemException {
+        // Retain the cleanup record for startup.
       }
-      await _db.deleteFolderPermanently(folder.id!);
     }
+    if (cleared.length > 0) await cleared.commit(noResult: true);
+    return names;
   }
 
   Future<void> moveFileToFolder(int fileId, int? folderId) async {
@@ -187,10 +204,14 @@ class VaultRepository {
 
     if (await tempDir.exists()) {
       try {
-        await for (final file in tempDir.list(followLinks: false)) {
+        await for (final file in tempDir.list(recursive: true, followLinks: false)) {
           if (file is File) {
-            fileCount++;
-            totalBytes += await file.length();
+            try {
+              totalBytes += await file.length();
+              fileCount++;
+            } on FileSystemException {
+              // The operation finished while its files were being counted.
+            }
           }
         }
       } catch (_) {}
@@ -208,21 +229,20 @@ class VaultRepository {
     if (await tempDir.exists()) {
       try {
         await for (final file in tempDir.list(followLinks: false)) {
-          if (file is File) {
-            await secureDeleteTempFile(file);
-          } else if (file is Directory) {
-            await file.delete(recursive: true);
-          }
+          await CacheMaintenance.bestEffort(() async {
+            if (file is File) {
+              await secureDeleteTempFile(file);
+            } else if (file is Directory) {
+              await file.delete(recursive: true);
+            }
+          });
         }
       } catch (_) {}
     }
   }
 
-  Future<void> secureDeleteTempFile(File tempFile) async {
-    if (await tempFile.exists()) {
-      await tempFile.delete();
-    }
-  }
+  Future<void> secureDeleteTempFile(File tempFile) =>
+      CacheMaintenance.releaseScratch(tempFile);
 
   Future<File?> getDatabaseFile() async {
     return await _db.getDatabaseFile();

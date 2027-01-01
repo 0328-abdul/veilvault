@@ -29,6 +29,11 @@ class BiometricVault(private val activity: FragmentActivity) {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setUserAuthenticationRequired(true)
+            .apply {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                }
+            }
             .build())
         return generator.generateKey()
     }
@@ -71,11 +76,17 @@ class BiometricVault(private val activity: FragmentActivity) {
                 override fun onAuthenticationError(code: Int, message: CharSequence) {
                     data.fill(0)
                     pending = false
-                    result.success(null)
+                    when (code) {
+                        BiometricPrompt.ERROR_USER_CANCELED,
+                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                        BiometricPrompt.ERROR_CANCELED -> result.success(null)
+                        else -> result.error("BIOMETRIC", message.toString(), null)
+                    }
                 }
             }
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle(if (password == null) "Unlock VeilVault" else "Enable biometric unlock")
+                .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setNegativeButtonText("Cancel")
                 .build()
             BiometricPrompt(activity, callback).authenticate(info, BiometricPrompt.CryptoObject(cipher))

@@ -6,6 +6,30 @@ plugins {
 }
 
 val signingPath = System.getenv("VEILVAULT_KEYSTORE")
+val integrationBuild = System.getenv("VEILVAULT_INTEGRATION_TEST") == "1"
+val flutterTarget = providers.gradleProperty("target").orElse("lib/main.dart")
+val integrationTarget = flutterTarget.get().replace('\\', '/').contains("integration_test/")
+check(!integrationTarget || integrationBuild) {
+    "Set VEILVAULT_INTEGRATION_TEST=1 to isolate integration tests from personal vaults."
+}
+val checkReleaseIdentity = tasks.register("checkReleaseIdentity") {
+    val missing = listOf("VEILVAULT_KEYSTORE", "VEILVAULT_STORE_PASSWORD",
+        "VEILVAULT_KEY_ALIAS", "VEILVAULT_KEY_PASSWORD")
+        .filter { System.getenv(it).isNullOrBlank() }
+    val hasKey = !signingPath.isNullOrBlank() && file(signingPath).isFile
+    val testing = integrationBuild
+    doLast {
+        check(!testing) { "Unset VEILVAULT_INTEGRATION_TEST before building a release." }
+        check(!integrationTarget) {
+            "Integration targets cannot be distributed."
+        }
+        check(missing.isEmpty()) { "Missing release signing settings: " + missing.joinToString() }
+        check(hasKey) { "VEILVAULT_KEYSTORE must point to a signing file." }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(checkReleaseIdentity)
+}
 
 android {
     namespace = "com.example.veilvault"
@@ -19,7 +43,7 @@ android {
 
     defaultConfig {
         applicationId = "com.example.veilvault"
-        if (System.getenv("VEILVAULT_INTEGRATION_TEST") == "1") {
+        if (integrationBuild) {
             applicationIdSuffix = ".integration"
         }
         minSdk = flutter.minSdkVersion

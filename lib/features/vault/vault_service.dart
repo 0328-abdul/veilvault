@@ -12,6 +12,7 @@ import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
 import 'password_rotation.dart';
 import 'gallery_controller.dart';
+import 'legacy_archive.dart';
 
 import '../settings/security_settings_service.dart';
 
@@ -23,6 +24,9 @@ class VaultService {
 
   VaultService(this._encryptor, this._repository, {this.securitySettingsService});
 
+  Future<LegacyArchive?> legacyArchive() =>
+      LegacyArchive.locate(_repository.database, _encryptor);
+
   Future<Directory> createImportDirectory() async =>
       Directory(await _repository.tempDecryptedDirectoryPath).createTemp('import-');
 
@@ -30,13 +34,22 @@ class VaultService {
     required File inputFile,
     required String password,
     bool deleteOriginal = false,
+    String? displayName,
+    String? checkpoint,
+    void Function(File)? onWriting,
+    ImportTimings? timings,
+    String? sourceDigest,
+    void Function(int size)? verifiedMove,
+    bool Function()? cancelled,
     void Function()? onOriginalRetained,
     String? contentUri,
     int? folderId,
   }) async {
+    final watch = timings == null ? null : (Stopwatch()..start());
     if (rotation.busy) throw StateError('Password change in progress');
     final encryptedFile = await _repository.createEmptyEncryptedFile();
-
+    final staged = File(p.join(await _repository.tempDecryptedDirectoryPath,
+        '${p.basename(encryptedFile.path)}.writing'));
     bool committed = false;
     try {
       final inputSize = await inputFile.length();
@@ -47,23 +60,36 @@ class VaultService {
           throw const FileSystemException('Insufficient free space');
         }
       }
-      final originalName = p.basename(inputFile.path);
+      final originalName = p.basename(displayName ?? inputFile.path);
+      if (originalName.isEmpty || originalName == '.' || originalName == '..') {
+        throw const FormatException('Invalid file name');
+      }
 
+      onWriting?.call(staged);
+      timings?.add('setup', watch!.elapsedMicroseconds);
       await _encryptor.encryptFile(
+        timings: timings,
+        mediaKey: _encryptor.contentKey,
         inputFile: inputFile,
-        outputFile: encryptedFile,
-        password: password,
+        outputFile: staged,
+        password: _encryptor.mediaPassword(password),
+        verify: deleteOriginal,
+        expectedDigest: deleteOriginal || inputSize < 63 * 1024 ? sourceDigest : null,
       );
 
-      final size = await encryptedFile.length();
+      watch?.reset();
+      final size = await staged.length();
       final ext = p.extension(originalName).toLowerCase();
       final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
 
-      if (deleteOriginal) {
-        await _encryptor.decryptFile(encryptedFile: encryptedFile, password: password);
-      }
+
+      if (cancelled?.call() == true) throw StateError('Import cancelled');
+      await _encryptor.publishImport(staged, encryptedFile);
+      timings?.add('publish', watch!.elapsedMicroseconds);
+      watch?.reset();
       final vaultFile = await _repository.saveEncryptedMetadata(
         originalName: originalName,
+        checkpoint: checkpoint,
         encryptedFileName: p.basename(encryptedFile.path),
         size: size,
         isVideo: isVideo,
@@ -71,12 +97,15 @@ class VaultService {
       );
 
       committed = true;
-      if (deleteOriginal) {
+      timings?.add('database', watch!.elapsedMicroseconds);
+      if (deleteOriginal && verifiedMove != null && sourceDigest != null) {
+        verifiedMove(inputSize);
+      } else if (deleteOriginal) {
         bool removed = false;
-        if (contentUri != null && contentUri.startsWith('content://')) {
+        if (sourceDigest != null && contentUri != null && contentUri.startsWith('content://')) {
           try {
             removed = await _securityChannel.invokeMethod<bool>('deleteFromGallery', {
-              'contentUri': contentUri, 'fileSize': inputSize,
+              'contentUri': contentUri, 'fileSize': inputSize, 'digest': sourceDigest,
             }) ?? false;
           } catch (_) {
             removed = false;
@@ -87,6 +116,7 @@ class VaultService {
 
       return vaultFile;
     } catch (e) {
+      await secureCleanup(staged);
       if (!committed && await encryptedFile.exists()) {
         await encryptedFile.delete();
       }
@@ -96,8 +126,8 @@ class VaultService {
 
   // --- Folder Management Methods ---
 
-  Future<VaultFolder> createFolder(String name, {int? parentId}) async {
-    return await _repository.createFolder(name, parentId: parentId);
+  Future<VaultFolder> createFolder(String name, {int? parentId, String? checkpoint}) async {
+    return await _repository.createFolder(name, parentId: parentId, checkpoint: checkpoint);
   }
 
   Future<List<VaultFolder>> getFolders({int? parentId}) async {
@@ -121,26 +151,93 @@ class VaultService {
   }
 
   Future<void> deleteFolderPermanently(VaultFolder folder, {DriveService? driveService}) async {
-    if (folder.id != null && driveService != null && driveService.isSignedIn) {
-      final folderFiles = await _repository.database.getAllFilesByFolderRecursive(folder.id!);
-      final names = folderFiles.map((file) => file.encryptedFileName).toSet();
+    final names = (await _repository.deleteFolderPermanently(folder)).toSet();
+    if (names.isNotEmpty && driveService != null && driveService.isSignedIn) {
       for (final item in await driveService.listEncryptedBackups()) {
         if (names.contains(item.name) && item.id != null) {
           await driveService.deleteBackup(item.id!);
         }
       }
     }
-    await _repository.deleteFolderPermanently(folder);
   }
 
-  Future<void> moveFilesToFolder(List<int> fileIds, int? targetFolderId) async {
-    for (var id in fileIds) {
-      await _repository.moveFileToFolder(id, targetFolderId);
-    }
+  Future<void> moveFilesToFolder(List<int> fileIds, int? targetFolderId) =>
+      _updateSelected(fileIds, {'folderId': targetFolderId});
+
+  Future<void> trashSelected(List<int> ids) =>
+      _updateSelected(ids, {'isDeleted': 1, 'deletedAt': DateTime.now().toIso8601String()});
+
+  Future<void> _updateSelected(List<int> fileIds, Map<String, Object?> fields) async {
+    final db = await _repository.database.database;
+    await db.transaction((tx) async {
+      for (int offset = 0; offset < fileIds.length; offset += 400) {
+        final ids = fileIds.sublist(offset, (offset + 400).clamp(0, fileIds.length));
+        await tx.update('vault_files', fields,
+          where: 'isDeleted = 0 AND id IN (${List.filled(ids.length, '?').join(',')})',
+          whereArgs: ids);
+      }
+    });
   }
 
   Future<List<VaultFile>> getFilesByFolder({int? folderId}) async {
     return await _repository.getFilesByFolder(folderId: folderId);
+  }
+
+  Future<int> activeCount() async {
+    final db = await _repository.database.database;
+    final rows = await db.rawQuery('SELECT COUNT(*) AS total FROM vault_files WHERE isDeleted = 0');
+    return rows.single['total'] as int;
+  }
+
+  Stream<List<Map<String, Object?>>> _activePages(List<String> columns) async* {
+    final db = await _repository.database.database;
+    int? cursor;
+    while (true) {
+      final page = await db.query('vault_files', columns: ['id', ...columns],
+          where: cursor == null ? 'isDeleted = 0' : 'isDeleted = 0 AND id > ?',
+          whereArgs: cursor == null ? null : [cursor], orderBy: 'id', limit: 300);
+      if (page.isEmpty) return;
+      cursor = page.last['id'] as int;
+      yield page;
+      if (page.length < 300) return;
+    }
+  }
+
+  Future<Set<String>> activeNames() async {
+    final names = <String>{};
+    await for (final page in _activePages(['encryptedFileName'])) {
+      names.addAll(page.map((row) => row['encryptedFileName'] as String));
+    }
+    return names;
+  }
+
+  Future<LibraryStats> libraryStats() async {
+    final result = LibraryStats(backups.health.value);
+    await for (final page in _activePages(['originalName', 'encryptedFileName', 'isVideo', 'size'])) {
+      for (final row in page) {
+        final category = VaultFile.categoryFor(row['originalName'] as String, row['isVideo'] == 1);
+        final size = row['size'] as int, name = row['encryptedFileName'] as String;
+        result.count++;
+        result.total += size;
+        result.sizes[category] = (result.sizes[category] ?? 0) + size;
+        result.counts[category] = (result.counts[category] ?? 0) + 1;
+        if (result.health.failed.contains(name)) {
+          result.failed++;
+        } else if (!result.health.verified.contains(name)) {
+          result.pending++;
+        }
+      }
+    }
+    final db = await _repository.database.database;
+    final trash = (await db.rawQuery(
+        'SELECT COUNT(*) AS items, COALESCE(SUM(size),0) AS bytes FROM vault_files WHERE isDeleted = 1')).single;
+    result.trashCount = trash['items'] as int;
+    result.trashBytes = trash['bytes'] as int;
+    for (final row in await db.query('vault_files', columns: ['originalName', 'size'],
+        where: 'isDeleted = 0', orderBy: 'size DESC, id DESC', limit: 5)) {
+      result.largest.add((row['originalName'] as String, row['size'] as int));
+    }
+    return result;
   }
 
   Future<List<VaultFile>> getAllActiveFiles() async {
@@ -206,15 +303,16 @@ class VaultService {
     required DriveService driveService,
   }) async {
     final encryptedFile = await _repository.createEmptyEncryptedFile();
-
+    final staged = File(p.join(await _repository.tempDecryptedDirectoryPath,
+        '${p.basename(encryptedFile.path)}.restoring'));
     try {
       await driveService.downloadEncryptedFile(
         fileId: driveFileId,
-        destinationFile: encryptedFile,
+        destinationFile: staged,
       );
-
-      await _encryptor.decryptFile(encryptedFile: encryptedFile, password: password);
-      final size = await encryptedFile.length();
+      await _encryptor.decryptFile(encryptedFile: staged, password: _encryptor.mediaPassword(password));
+      final size = await staged.length();
+      await staged.rename(encryptedFile.path);
       final ext = p.extension(fileName).toLowerCase();
       final isVideo = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.webm'].contains(ext);
 
@@ -225,6 +323,7 @@ class VaultService {
         isVideo: isVideo,
       );
     } catch (e) {
+      await secureCleanup(staged);
       if (await encryptedFile.exists()) {
         await encryptedFile.delete();
       }
@@ -249,13 +348,17 @@ class VaultService {
     final tempDirPath = await _repository.tempDecryptedDirectoryPath;
     final tempFile = File(p.join(tempDirPath, '${const Uuid().v4()}${p.extension(p.basename(vaultFile.originalName))}'));
 
-    await _encryptor.decryptFile(
-      encryptedFile: localEncryptedFile,
-      outputFile: tempFile,
-      password: password,
-    );
-
-    return tempFile;
+    try {
+      await _encryptor.decryptFile(
+        encryptedFile: localEncryptedFile,
+        outputFile: tempFile,
+        password: _encryptor.mediaPassword(password),
+      );
+      return tempFile;
+    } catch (_) {
+      await secureCleanup(tempFile);
+      rethrow;
+    }
   }
 
   Future<void> secureCleanup(File tempFile) async {
@@ -347,4 +450,14 @@ class VaultService {
   Future<File?> getDatabaseFile() async {
     return await _repository.getDatabaseFile();
   }
+}
+
+class LibraryStats {
+  LibraryStats(this.health);
+  final BackupHealth health;
+  final counts = <VaultFileCategory, int>{};
+  final sizes = <VaultFileCategory, int>{};
+  final largest = <(String, int)>[];
+  int trashBytes = 0, trashCount = 0;
+  int count = 0, total = 0, failed = 0, pending = 0;
 }

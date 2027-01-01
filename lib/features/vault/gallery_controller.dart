@@ -2,13 +2,14 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
+
 import 'package:image/image.dart' as image;
 import 'package:path/path.dart' as p;
 
 import '../../models/vault_file.dart';
 import '../cryptography/file_encryptor.dart';
 import 'vault_repository.dart';
+import 'cache_maintenance.dart';
 
 class GalleryController {
   GalleryController(this.repo, this.cipher);
@@ -55,16 +56,39 @@ class GalleryController {
           'isDeleted = 0',
           if (!global) folder == null ? 'folderId IS NULL' : 'folderId = ?',
           if (favorites) 'favorite = 1',
-          if (query.isNotEmpty) 'instr(lower(originalName), lower(?)) > 0',
+          if (query.isNotEmpty) """(instr(lower(originalName), lower(?)) > 0 OR EXISTS (
+          SELECT 1 FROM vault_state WHERE name = 'gallery_tags_' || vault_files.id
+          AND instr(lower(value), lower(?)) > 0))""",
           if (kinds.isNotEmpty) "(${kinds.join(' OR ')})",
           if (after != null) '($field $op ? OR ($field = ? AND id < ?))',
         ].join(' AND '),
-        whereArgs: [if (!global && folder != null) folder, if (query.isNotEmpty) query,
+        whereArgs: [if (!global && folder != null) folder, if (query.isNotEmpty) ...[query, query],
           for (final ext in extensions) '%.$ext',
           if (after != null) ...[cursor, cursor, after.id],
         ],
         orderBy: '$order, id DESC', limit: limit);
     return rows.map(VaultFile.fromMap).toList();
+  }
+
+  Future<List<VaultFile>> recent(List<int> ids) async {
+    if (ids.isEmpty) return [];
+    final db = await repo.database.database;
+    final rows = await db.query('vault_files',
+        where: 'isDeleted = 0 AND id IN (${List.filled(ids.length, '?').join(',')})',
+        whereArgs: ids);
+    final files = {for (final row in rows) row['id']: VaultFile.fromMap(row)};
+    return [for (final id in ids) if (files.containsKey(id)) files[id]!];
+  }
+
+  Future<Map<int, int>> folderStyles(int? parent) async {
+    final db = await repo.database.database;
+    final rows = await db.rawQuery("""
+      SELECT f.id, s.value FROM vault_folders AS f
+      JOIN vault_state AS s ON s.name = 'gallery_style_' || f.id
+      WHERE f.isDeleted = 0 AND ${parent == null ? 'f.parentId IS NULL' : 'f.parentId = ?'}
+    """, parent == null ? null : [parent]);
+    return {for (final row in rows)
+      row['id'] as int: int.tryParse(row['value'].toString()) ?? 0};
   }
 
   Future<void> favorite(VaultFile file) async {
@@ -92,29 +116,30 @@ class GalleryController {
     await db.rawInsert('INSERT OR REPLACE INTO vault_state (name, value) VALUES (?, ?)', ['gallery_$key', value]);
   }
 
-  // Only compare equal-size candidates. Plaintext hashes stay in this scan.
+  // Cache only for this unlocked session. Never use these hints for deletion.
+  final _fingerprints = <String, (DateTime, DateTime, int, String)>{};
+
   Future<List<VaultFile>> duplicates(String password, bool Function() cancelled) async {
     final db = await repo.database.database;
     final rows = await db.rawQuery('SELECT * FROM vault_files WHERE isDeleted = 0 '
         'AND size IN (SELECT size FROM vault_files WHERE isDeleted = 0 GROUP BY size HAVING count(*) > 1)');
     final matches = <String, List<VaultFile>>{};
-    final dir = await Directory(await repo.tempDecryptedDirectoryPath).createTemp('scan-');
-    try {
-      final plain = File(p.join(dir.path, 'item'));
-      for (final row in rows) {
-        if (cancelled()) return [];
-        final item = VaultFile.fromMap(row);
-        final input = await repo.getLocalEncryptedFile(item);
-        if (input == null) continue;
-        await cipher.decryptFile(encryptedFile: input, outputFile: plain, password: password);
-        final digest = await sha256.bind(plain.openRead()).first;
-        (matches[digest.toString()] ??= []).add(item);
-        await plain.delete();
-      }
-      return matches.values.where((group) => group.length > 1).expand((group) => group).toList();
-    } finally {
-      await dir.delete(recursive: true);
+    for (final row in rows) {
+      if (cancelled()) return [];
+      final item = VaultFile.fromMap(row);
+      final input = await repo.getLocalEncryptedFile(item);
+      if (input == null) continue;
+      final stat = await input.stat();
+      final cached = _fingerprints[input.path];
+      final digest = cached != null && cached.$1 == stat.modified &&
+          cached.$2 == stat.changed && cached.$3 == stat.size
+          ? cached.$4 : await cipher.fingerprint(input, cipher.mediaPassword(password));
+      if (cancelled()) return [];
+      if (_fingerprints.length >= 4096) _fingerprints.remove(_fingerprints.keys.first);
+      _fingerprints[input.path] = (stat.modified, stat.changed, stat.size, digest);
+      (matches[digest] ??= []).add(item);
     }
+    return matches.values.where((group) => group.length > 1).expand((group) => group).toList();
   }
 
   Future<void> _queue = Future.value();
@@ -135,21 +160,29 @@ class GalleryController {
     final plain = File(p.join(dir.path, 'image'));
     try {
       if (await cached.exists()) {
-        await cipher.decryptFile(encryptedFile: cached, outputFile: plain, password: password);
-        return await plain.readAsBytes();
+        try {
+          await cipher.decryptFile(encryptedFile: cached, outputFile: plain, password: cipher.mediaPassword(password));
+          return await plain.readAsBytes();
+        } catch (_) {
+          // A discarded or damaged thumbnail can be regenerated from the media.
+          if (!active()) return null;
+        }
       }
-      await cipher.decryptFile(encryptedFile: file, outputFile: plain, password: password);
+      await cipher.decryptFile(encryptedFile: file, outputFile: plain, password: cipher.mediaPassword(password));
       if (!active()) return null;
       final path = plain.path;
       final bytes = await Isolate.run(() => _resize(path));
       if (bytes == null || !active()) return null;
       await plain.writeAsBytes(bytes, flush: true);
       final part = File(p.join(dir.path, 'preview.enc'));
-      await cipher.encryptFile(inputFile: plain, outputFile: part, password: password);
-      if (active() && await file.exists()) await part.rename(cached.path);
+      await cipher.encryptFile(inputFile: plain, outputFile: part, password: cipher.mediaPassword(password));
+      if (active() && await file.exists()) {
+        await part.rename(cached.path);
+        CacheMaintenance.previewWritten(file.parent);
+      }
       return bytes;
     } finally {
-      await dir.delete(recursive: true);
+      await CacheMaintenance.releaseScratch(dir);
     }
   }
 
