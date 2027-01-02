@@ -15,6 +15,14 @@ For the standalone Android debug suite, set `$env:VEILVAULT_INTEGRATION_TEST='1'
 
 The benchmark covers 1,000 metadata rows and 338 synthetic 4 KiB inputs. The import phase uses a temporary input and a verified-copy callback. It excludes Android picker access and physical source removal. Sync and repair use a simulated remote, so these measurements exclude real network latency.
 
+## Notifications in 3.2.0
+
+Open **Settings → Notifications** in the primary vault. Android alerts are opt-in. The notification center shows reminders, queue status and a link to recent activity even if system alerts are off. Pull down to refresh. Android settings control channel sounds and vibration.
+
+Progress is silent. Hide details is on by default. Turn it off to see operation names and counts. File names, previews and vault names are excluded. Pause and cancel take effect at safe transfer boundaries. Tapping an alert while idle in the primary vault returns to unlock. Opening a running transfer keeps its current authenticated session and follows the normal lock policy.
+
+**Keep transfers running** enables an Android data sync foreground service for library imports and exports. The service cannot override auto-lock or restart a killed transfer. The encrypted backup queue runs separately through WorkManager. Reminder intervals are approximate and use a snapshot of the last unlocked vault state.
+
 ## Import and restore safety
 
 Folder imports preserve nested and empty folders. Dot-prefixed entries are skipped unless you choose Include hidden files and folders. Review skipped entries and retained originals in the transfer report. A move can leave the original folder structure on the device.

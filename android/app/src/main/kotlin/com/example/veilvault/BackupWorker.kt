@@ -30,6 +30,8 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             val id = prefs.getString("active", null)
             prefs.edit().clear().commit()
             WorkManager.getInstance(ctx).cancelUniqueWork(JOB)
+            VaultNotices.cancel(ctx)
+            VaultNotices.cancel(ctx, 7305)
             if (id != null) folder(ctx, id).deleteRecursively()
         }
 
@@ -205,10 +207,25 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
 
     private class MissingBackupFiles : Exception()
 
+    override fun onStopped() {
+        super.onStopped()
+        if (prefs.getString("active", null) == ticket) VaultNotices.cancel(applicationContext)
+    }
+
+    private var lastUpdate = 0L
+    private fun report(state: String, done: Int = 0, total: Int = 0) {
+        if (isStopped || prefs.getString("active", null) != ticket) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (state == "active" && now - lastUpdate < 750) return
+        lastUpdate = now
+        VaultNotices.show(applicationContext, "queue", ticket, state, done, total)
+    }
+
     override fun doWork(): Result {
         val dir = folder(applicationContext, ticket)
         return try {
             checkNetwork()
+            report("active", prefs.getInt(ticket, 0), inputData.getInt("count", 0))
             val account = requireNotNull(GoogleSignIn.getLastSignedInAccount(applicationContext)?.account)
             val access = GoogleAuthUtil.getToken(applicationContext, account, AUTH)
             val root = File(applicationContext.applicationInfo.dataDir, "app_flutter/encrypted_vault")
@@ -219,6 +236,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             }
             fun send(i: Int, total: Int, item: JSONObject) {
                 checkNetwork()
+                report("active", i, total)
                 val name = item.getString("name")
                 require(if (i == total - 1) name == INDEX else name.matches(Regex("[a-zA-Z0-9_-]+[.]enc")))
                 if (name == INDEX && completeInventory) {
@@ -251,26 +269,32 @@ class BackupWorker(context: Context, params: WorkerParameters) : Worker(context,
             }
             if (completeInventory) verifyInventory(inventory, access, true)
             if (current()) {
+                if (completeInventory) VaultNotices.backedUp(applicationContext)
+                report(if (completeInventory) "done" else "failed")
                 prefs.edit().remove("active").remove(ticket).putString("message", if (completeInventory) "Background backup verified" else "Upload finished. Check backup health.").commit()
                 dir.deleteRecursively()
             }
             Result.success()
         } catch (_: MissingBackupFiles) {
+            report("failed")
             if (current()) prefs.edit().putString("message",
                 "Drive files are missing or changed. Clear the queue and back up again.").apply()
             Result.failure()
         } catch (_: IOException) {
             if (current() && runAttemptCount < 12) {
                 prefs.edit().putString("message", "Waiting to resume upload").apply()
+                report("retry")
                 Result.retry()
             } else {
                 if (prefs.getString("active", null) == ticket) {
+                    report("failed")
                     prefs.edit().putString("message", "Upload interrupted. Clear the queue and retry.").apply()
                 }
                 Result.failure()
             }
         } catch (_: Exception) {
             if (prefs.getString("active", null) == ticket) {
+                report("failed")
                 prefs.edit().putString("message", "Upload stopped. Cancel, reconnect and queue again.").apply()
             }
             Result.failure()

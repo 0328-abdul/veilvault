@@ -1,4 +1,5 @@
 import 'vault_help.dart';
+import '../notifications/notification_settings.dart';
 import 'legacy_cleanup_tile.dart';
 import '../auth/portable_recovery.dart';
 import 'preferences_ui.dart';
@@ -343,6 +344,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(leading: Icon(destination.icon), title: Text(destination.label),
                     trailing: const Icon(Icons.chevron_right), onTap: () => _open(destination)),
             ])),
+          if (widget.authService.primary && widget.vaultService != null)
+            ListTile(leading: const Icon(Icons.notifications_outlined), title: const Text('Notifications'),
+              subtitle: const Text('Transfer controls, reminders and notification center'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(context, MaterialPageRoute(
+                builder: (_) => NotificationSettings(widget.vaultService!.backups)))),
           ListTile(leading: const Icon(Icons.help_outline), title: const Text('Help and setup'),
               onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const VaultHelp()))),
           if (widget.vaultService != null)

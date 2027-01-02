@@ -2,7 +2,7 @@ name: veilvault
 description: Zero-Knowledge Private Encrypted Vault.
 
 publish_to: 'none'
-version: 3.1.0+8
+version: 3.2.0+9
 
 environment:
   sdk: '>=3.14.0 <4.0.0'

@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../../experience.dart';
 import '../../models/vault_file.dart';
 import 'vault_service.dart';
+import '../notifications/notifications.dart';
 import 'import_checkpoint.dart';
 import 'cache_maintenance.dart';
 
@@ -80,8 +81,23 @@ class _TransferDialogState extends State<TransferDialog> {
     super.dispose();
   }
 
+  TransferNotice? _notice;
+
+  void _command(String action) {
+    if (_cancelled || _finished) return;
+    if (action == 'Cancel') {
+      _stop();
+    } else if (!_canRetry) {
+      _pause = action == 'Pause';
+      _notice?.pause(_pause);
+    }
+    _refresh();
+  }
+
   void _stop() {
     _stopped = true;
+    _notice?.finish(success: false, cancelled: true);
+    _notice = null;
     final prefix = _resumeCopy;
     if (!_interrupted && prefix != null) unawaited(_forget(prefix));
     if (_picked) unawaited(platform.invokeMethod<void>('cancelImport').catchError((_) {}));
@@ -93,6 +109,7 @@ class _TransferDialogState extends State<TransferDialog> {
   Future<void> _tick() async {
     if (_polling || !mounted) return;
     _polling = true;
+    if (!_stopped) _notice?.update(_processed, _total);
     try {
       if (_scanning || _copying) {
         final stats = await platform.invokeMapMethod<String, dynamic>('importProgress');
@@ -138,6 +155,8 @@ class _TransferDialogState extends State<TransferDialog> {
           return;
         }
       }
+      _notice = VaultNotifications.start(service.backups.repo,
+          _exporting ? 'export' : 'import', command: _command);
       _elapsed.start();
       _timer = Timer.periodic(const Duration(milliseconds: 350), (_) => _tick());
       if (shared != null) {
@@ -215,6 +234,7 @@ class _TransferDialogState extends State<TransferDialog> {
         if (_cancelled) return;
         await _checkpoint.remember(parent: widget.parentId, folder: widget.folder,
             move: moving, hidden: widget.includeHidden, autoResume: widget.resumeOnUnlock);
+        unawaited(VaultNotifications.reminders(service.backups.repo));
         final prefix = '${service.backups.repo.database.space}/${_checkpoint.prefix}';
         final remember = widget.resumeOnUnlock && widget.folder && !moving;
         if (remember) _resumeCopy = prefix;
@@ -243,6 +263,8 @@ class _TransferDialogState extends State<TransferDialog> {
           await _importPass(input, retry);
           if (_cancelled || _error.isNotEmpty || _failed == 0) break;
           _decision = Completer<bool>();
+          _notice?.finish(success: false);
+          _notice = null;
           _canRetry = true;
           _stage = 'Import report';
           _name = '';
@@ -253,6 +275,7 @@ class _TransferDialogState extends State<TransferDialog> {
             if (mounted) Navigator.pop(context);
             break;
           }
+          _notice = VaultNotifications.start(service.backups.repo, 'import', command: _command);
           input = retry;
           _total = _failed;
           _processed = _failed = 0;
@@ -268,6 +291,8 @@ class _TransferDialogState extends State<TransferDialog> {
       if (!_cancelled) _error = friendly(e);
     } finally {
       _timer?.cancel();
+      _notice?.finish(success: _error.isEmpty && _failed == 0 && _unreadable == 0 && _retained == 0,
+          cancelled: _cancelled);
       if (_total > 0) {
         final action = exports != null ? 'Export' : moving ? 'Move' : 'Copy';
         final outcome = _cancelled ? 'Stopped' : _error.isNotEmpty ? 'Interrupted'
@@ -493,7 +518,7 @@ class _TransferDialogState extends State<TransferDialog> {
           TextButton(onPressed: () { if (!_decision!.isCompleted) _decision!.complete(false); }, child: const Text('Keep results')),
           FilledButton(onPressed: () { if (!_decision!.isCompleted) _decision!.complete(true); }, child: const Text('Retry failed')),
         ] else if (_elapsed.isRunning) ...[
-          if (!_scanning) TextButton(onPressed: _stopped ? null : () => setState(() => _pause = !_pause),
+          if (!_scanning) TextButton(onPressed: _stopped ? null : () => _command(_pause ? 'Resume' : 'Pause'),
             child: Text(_pause ? 'Resume' : 'Pause after file')),
           TextButton(onPressed: _stopped ? null : () { _stop(); _refresh(); }, child: const Text('Cancel')),
         ],

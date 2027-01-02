@@ -46,6 +46,28 @@
 - [x] Store foreground sync events per item with a bounded local history.
 - [x] Include individual background job events in that history.
 
+## Notification device checks for 3.2.0+9
+
+Use the isolated debug app with synthetic data. The standalone interactive test is `integration_test/notification_device_test.dart`. Allow notifications when prompted, then expand the progress notification and tap Pause, Resume and Cancel in order. Only use this test with a disposable integration profile. It restores app preferences but leaves the Android permission as chosen.
+
+Verified on Android API 37 on 2027-01-02 with synthetic events and Android notification and service inspection.
+
+- [x] Grant notification permission and verify a pending-import reminder in the unlocked session.
+- [x] Verify private progress with generic text, secret visibility, silent delivery and two controls.
+- [x] Receive Pause, Resume and Cancel in order. Confirm the foreground data sync service stops on cancellation.
+- [x] With details enabled, verify restore progress at 7 of 10, a silent failure alert, and no remaining test notifications after cleanup.
+
+Remaining checks
+
+- [ ] Check opt-in, denial, rationale, Android settings, permission revocation, channel muting and silent updates on Android 13+ and a pre-13 device.
+- [ ] Check private progress, pause, resume and cancel with multi-file imports, exports, Drive sync and restore. Verify stale actions cannot affect a later job.
+- [ ] Tap a result while idle and verify authentication. Tap progress during a transfer and check that the configured lock deadline still applies.
+- [ ] Confirm the lock screen hides content and secondary vaults never publish operation details or expose primary notification settings.
+- [ ] Minimize an import with background support enabled, then test immediate lock, timed lock, cancellation, low storage and process death. Verify original files and scratch cleanup.
+- [ ] Check reminders after changing frequency, completing a backup, dismissing a pending import, and emptying the recycle bin. Check delivery after reboot.
+- [ ] Verify WorkManager offline retry, account change, cancellation, final verification and cleanup with a disposable Drive account.
+- [ ] Review dataSync service declaration and distribution requirements before publishing.
+
 ## 7. Release
 
 - [x] Add host regression tests and a separate Android integration test package.

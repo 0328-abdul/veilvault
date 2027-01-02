@@ -1,4 +1,5 @@
 import 'experience.dart';
+import 'features/notifications/notifications.dart';
 import 'features/vault/vault_db.dart';
 import 'features/vault/cache_maintenance.dart';
 import 'dart:async';
@@ -81,6 +82,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   @override
   void dispose() {
     _lockTimer?.cancel();
+    VaultNotifications.lock();
     preferences.removeListener(_preferencesChanged);
     _intentSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -94,6 +96,9 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final settings = _securitySettingsService;
+    if (state == AppLifecycleState.inactive && _activeAuth?.primary == true && _activeVault != null) {
+      unawaited(VaultNotifications.reminders(_activeVault!.backups.repo));
+    }
     if (_masterPassword == null || settings == null || !settings.autoLock) return;
     if (state == AppLifecycleState.resumed) {
       _lockTimer?.cancel();
@@ -169,6 +174,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     }
     setState(() {
       _firstUnlock = false;
+      if (auth.primary) VaultNotifications.unlock(service.backups.repo, _lockVault);
       _activeVault = service;
       _activeAuth = auth;
       _startTab = destination;
@@ -180,6 +186,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     _lockTimer?.cancel();
     _deadline = null;
     if (!mounted || _masterPassword == null) return;
+    VaultNotifications.lock();
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     setState(() {

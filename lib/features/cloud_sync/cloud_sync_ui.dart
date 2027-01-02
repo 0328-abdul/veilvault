@@ -1384,32 +1384,22 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
   }
 }
 
-class _TransferActions extends StatefulWidget {
+class _TransferActions extends StatelessWidget {
   const _TransferActions(this.controller);
   final BackupController controller;
 
   @override
-  State<_TransferActions> createState() => _TransferActionsState();
-}
-
-class _TransferActionsState extends State<_TransferActions> {
-  bool stopping = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final controller = widget.controller;
-    return Wrap(children: [
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: controller.controls,
+    builder: (_, _, _) => Wrap(children: [
       TextButton(
-        onPressed: stopping ? null : () => setState(controller.togglePause),
+        onPressed: controller.stopped ? null : controller.togglePause,
         child: Text(controller.paused ? 'Resume' : 'Pause after file'),
       ),
       TextButton(
-        onPressed: stopping ? null : () {
-          controller.cancel();
-          setState(() => stopping = true);
-        },
-        child: Text(stopping ? 'Stopping…' : 'Cancel'),
+        onPressed: controller.stopped ? null : controller.cancel,
+        child: Text(controller.stopped ? 'Stopping…' : 'Cancel'),
       ),
-    ]);
-  }
+    ]),
+  );
 }

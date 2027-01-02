@@ -34,6 +34,12 @@ Picker moves compare the authenticated copy to the staged source digest. Before 
 
 During an unlocked session the backup path remembers up to 2,048 authenticated ciphertext checksums. For files up to 64 KiB it can reuse verification after hashing the complete current ciphertext and matching the credential. Lock discards this cache. The explicit integrity scan independently authenticates every file.
 
+## Notification privacy
+
+Only the primary unlocked session can register interactive transfer controls. Android uses immutable explicit intents and a non-exported receiver. The queued backup worker may report its own status after lock. Live Flutter controls are cleared on lock. The data sync service receives no vault credentials, URIs or file paths.
+
+System alerts request secret lock-screen visibility. Android and notification listeners can still observe the app identity, timing, progress and any details the user enables. App-private preferences store alert options, the last recorded backup time and, for enabled reminders, coarse flags for outstanding work and a recycle-bin deadline. Reminder workers do not open the vault database.
+
 ## Viewing and export
 
 Viewing uses temporary plaintext files. Cleanup unlinks files and retries cache cleanup on launch. Flash storage, filesystem caches and external viewers prevent a guarantee of secure erasure. Gallery exports, source originals and copies made by other apps remain outside the vault. Use Copy until you have verified recovery on another installation.

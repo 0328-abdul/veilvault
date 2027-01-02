@@ -1,4 +1,5 @@
 import 'dart:io';
+import '../notifications/notifications.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
@@ -72,6 +73,8 @@ class PasswordRotation {
       throw const FormatException('Use a different password of at least 12 characters.');
     }
     busy = true;
+    final notice = VaultNotifications.start(repo, 'security');
+    var committed = false;
     try {
       if (!await auth.verifyPassword(previous)) throw StateError('Incorrect current password');
       if (await auth.match(next) != null) throw const FormatException('Use a different password.');
@@ -115,6 +118,7 @@ class PasswordRotation {
           await plain.delete();
           if (await output.length() != row['size']) throw StateError('Verification failed');
           replacements[old] = name;
+          notice?.update(replacements.length, rows.length);
           progress(replacements.length, rows.length);
         }
         if (cancelled()) throw StateError('Password change cancelled');
@@ -146,6 +150,7 @@ class PasswordRotation {
               conflictAlgorithm: ConflictAlgorithm.replace);
         });
         cipher.contentKey = wrapped;
+        committed = true;
       } finally {
         try {
           await CacheMaintenance.releaseScratch(dir);
@@ -158,6 +163,7 @@ class PasswordRotation {
       }
     } finally {
       busy = false;
+      notice?.finish(success: committed, cancelled: !committed && cancelled());
     }
   }
 }

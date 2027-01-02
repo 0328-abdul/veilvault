@@ -14,6 +14,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
+    private val notices = NoticeBridge(this)
     private val biometric by lazy { BiometricVault(this) }
     private val CHANNEL = "com.example.veilvault/security"
     private var exportRequest: Pair<File, MethodChannel.Result>? = null
@@ -24,6 +25,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        notices.attach(flutterEngine.dartExecutor.binaryMessenger)
         val access = CopyAccess(applicationContext)
         CopyAccess.executor.execute { runCatching { access.expire() } }
 
@@ -345,7 +347,13 @@ class MainActivity : FlutterFragmentActivity() {
         }.start()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == VaultNotices.openAction) notices.opened()
+    }
+
     override fun onDestroy() {
+        notices.close()
         cancelledDeletion = true
         source?.let { active -> Thread { active.cancel() }.start() }
         source = null

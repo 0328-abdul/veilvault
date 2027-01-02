@@ -1,4 +1,5 @@
 import 'dart:isolate';
+import '../notifications/notifications.dart';
 import '../cryptography/content_key.dart';
 import 'package:uuid/uuid.dart';
 import 'file_digest.dart';
@@ -226,6 +227,18 @@ class BackupController {
   bool get busy => _busy;
   bool get stopped => _cancelled;
 
+  TransferNotice? _notice;
+  final controls = ValueNotifier<int>(0);
+
+  void _command(String action) {
+    if (!_busy || _cancelled) return;
+    if (action == 'Cancel') {
+      cancel();
+    } else if ((action == 'Pause') != paused) {
+      togglePause();
+    }
+  }
+
   void togglePause() {
     if (_resume == null) {
       _resume = Completer<void>();
@@ -233,11 +246,14 @@ class BackupController {
       _resume!.complete();
       _resume = null;
     }
+    _notice?.pause(paused);
+    controls.value++;
   }
 
   void cancel() {
     _cancelled = true;
     if (paused) togglePause();
+    controls.value++;
   }
 
   Future<void> recordActivity(String operation, String result) async {
@@ -272,6 +288,17 @@ class BackupController {
     var status = 'Interrupted';
     activity.value = 'Preparing file list…';
     _cancelled = false;
+    final kind = switch (operation) {
+      'Drive sync' => 'backup',
+      'Restore' => 'restore',
+      'Backup snapshot' => 'snapshot',
+      'Encrypted share' => 'share',
+      _ => null,
+    };
+    if (kind != null) {
+      _notice = VaultNotifications.start(repo, kind, command: _command);
+      controls.value++;
+    }
     try {
       final dir = await Directory(await repo.tempDecryptedDirectoryPath).createTemp('sync-');
       try {
@@ -281,6 +308,8 @@ class BackupController {
       }
       status = 'Finished';
     } finally {
+      _notice?.finish(success: status == 'Finished', cancelled: _cancelled);
+      _notice = null;
       await recordActivity(operation, _cancelled ? 'Cancelled' : status);
       if (paused) togglePause();
       _busy = false;
@@ -365,6 +394,7 @@ class BackupController {
             await repo.database.recordSyncBatch(batch);
           }
           failures.remove(file.encryptedFileName);
+          _notice?.update(uploaded + skipped, index.files.length);
           progress(uploaded, skipped, index.files.length);
         } catch (_) {
           failures.add(file.encryptedFileName);
@@ -445,6 +475,7 @@ class BackupController {
         index.checksums[file.encryptedFileName] = await cipher.verifiedChecksum(
             local, cipher.mediaPassword(password));
       entries[file.encryptedFileName] = local;
+      _notice?.update(entries.length, index.files.length);
     }
     if (await (await db.transaction(BackupIndex.read)).fingerprint() != initial) throw StateError('Vault changed');
     final plain = File(p.join(dir.path, 'index.json'));
@@ -470,6 +501,7 @@ class BackupController {
     final copies = <VaultFile>[];
     final plain = File(p.join(dir.path, 'item'));
     for (final file in selection) {
+      if (paused) await _resume!.future;
       if (stopped()) throw StateError('Export cancelled');
       activity.value = 'Encrypting ${copies.length + 1} of ${selection.length}';
       final source = await repo.getLocalEncryptedFile(file);
@@ -483,9 +515,11 @@ class BackupController {
       entries[name] = output;
       copies.add(VaultFile(originalName: file.originalName, encryptedFileName: name,
           size: await output.length(), isVideo: file.isVideo, createdAt: DateTime.now()));
+      _notice?.update(copies.length, selection.length);
     }
     final index = BackupIndex([], copies);
     for (final entry in entries.entries) {
+      if (paused) await _resume!.future;
       if (stopped()) throw StateError('Export cancelled');
       index.checksums[entry.key] = await _digest(entry.value);
     }
@@ -551,6 +585,7 @@ class BackupController {
     final sourceMedia = sourceKey?.secret ?? sourcePassword;
     final localMedia = cipher.mediaPassword(password);
     final remote = {for (final f in cloud) f.name: f};
+    _notice?.update(0, index.files.length);
     onProgress?.call(0, index.files.length, 'Checking free space…');
     final root = await repo.vaultDirectoryPath;
     final database = await repo.database.database;
@@ -628,6 +663,7 @@ class BackupController {
         }
         if (valid && alias != null) {
           done++;
+          _notice?.update(done, index.files.length);
           onProgress?.call(done, index.files.length, 'Already restored $done of ${index.files.length}');
           return;
         }
@@ -687,6 +723,7 @@ class BackupController {
           }
         }
         done++;
+        _notice?.update(done, index.files.length);
         onProgress?.call(done, index.files.length, 'Verified $done of ${index.files.length}');
       });
       if (paused) await _resume!.future;
