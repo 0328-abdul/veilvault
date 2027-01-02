@@ -25,6 +25,7 @@ private const val PROGRESS = "vault-progress"
 private const val SILENT = "vault-quiet"
 private const val ALERT = "vault-alert"
 private const val IMPORT = 7201
+private const val RESTORE = 7203
 private const val QUEUE = 7205
 private const val CHECK = 7206
 private const val DAY = 86400000L
@@ -40,11 +41,13 @@ private fun Context.allowed() = (Build.VERSION.SDK_INT < 33 ||
 // Only fixed labels and numbers cross the notification boundary.
 object VaultNotices {
     private val ids = mapOf("snapshot" to 7207, "share" to 7208, "import" to IMPORT, "export" to IMPORT, "backup" to 7202,
-        "restore" to 7203, "security" to 7204, "queue" to QUEUE, "check" to CHECK)
+        "restore" to RESTORE, "security" to 7204, "queue" to QUEUE, "check" to CHECK)
     private val running = mutableMapOf<Int, String>()
     // Unpredictable, process-local action. A cold start already uses the unlock screen.
     val openAction = "com.example.veilvault.OPEN." + java.util.UUID.randomUUID()
     var dispatch: ((String, String) -> Unit)? = null
+    var foregroundId = IMPORT
+        private set
     var foreground: Notification? = null
         private set
 
@@ -78,11 +81,18 @@ object VaultNotices {
         }
     }
 
-    fun clear(ctx: Context, all: Boolean = false) {
+    fun clear(ctx: Context, all: Boolean = false, keepDrive: Boolean = false) {
+        val preserve = keepDrive && running.containsKey(RESTORE)
+        val restore = if (preserve) running[RESTORE] else null
         running.clear()
-        foreground = null
-        ctx.stopService(Intent(ctx, TransferService::class.java))
-        for (id in ids.values.distinct()) if (id != QUEUE && id != CHECK) cancel(ctx, id)
+        if (restore != null) running[RESTORE] = restore
+        if (!preserve || foregroundId != RESTORE) {
+            foreground = null
+            ctx.stopService(Intent(ctx, TransferService::class.java))
+        }
+        for (id in ids.values.distinct()) {
+            if (id != QUEUE && id != CHECK && !(preserve && id == RESTORE)) cancel(ctx, id)
+        }
         if (all) {
             cancel(ctx, QUEUE)
             cancel(ctx, CHECK)
@@ -95,7 +105,8 @@ object VaultNotices {
     }
 
     fun show(ctx: Context, kind: String, token: String, state: String,
-             done: Int = 0, total: Int = 0, controls: Boolean = false) {
+             done: Int = 0, total: Int = 0, controls: Boolean = false,
+             drive: Boolean = false, locked: Boolean = false) {
         // A disabled channel or unavailable foreground service must not fail a transfer.
         runCatching {
             val id = ids[kind] ?: return
@@ -106,22 +117,26 @@ object VaultNotices {
             if (!ongoing && kind != "check") {
                 if (!queue && running[id] != token) return
                 if (!queue) running.remove(id)
-                if (id == IMPORT) {
+                if (id == foregroundId && foreground != null) {
                     foreground = null
                     ctx.stopService(Intent(ctx, TransferService::class.java))
                 }
                 cancel(ctx, id)
             }
-            if (state == "cancelled" || !prefs.getBoolean("enabled", false) || !ctx.allowed()) return
+            if (state == "cancelled") return
             val category = when (kind) {
                 "security" -> "security"
                 "check" -> "reminders"
                 "queue", "backup", "restore", "snapshot" -> "backups"
                 else -> "transfers"
             }
-            if (!prefs.getBoolean(category, true)) return
+            // A user-confirmed Drive restore needs a dataSync service even
+            // when optional transfer alerts are off. Keep its notification generic.
+            val restoring = drive && id == RESTORE && ongoing
+            val alerts = prefs.getBoolean("enabled", false) && prefs.getBoolean(category, true) && ctx.allowed()
+            if (!alerts && !restoring) return
             val quiet = prefs.getBoolean("silent", true)
-            val hidden = prefs.getBoolean("private", true)
+            val hidden = locked || !alerts || prefs.getBoolean("private", true)
             val channel = if (ongoing) PROGRESS else if (quiet) SILENT else ALERT
             val title = if (hidden) "VeilVault" else kinds.getValue(kind)
             val label = when (state) {
@@ -146,7 +161,7 @@ object VaultNotices {
             if (ongoing) {
                 val percent = if (total > 0) (100L * done / total).coerceIn(0, 100).toInt() else 0
                 builder.setProgress(100, percent, total <= 0)
-                if (controls) {
+                if (controls && alerts && !locked) {
                     builder.addAction(action(ctx, token, if (state == "paused") "Resume" else "Pause"))
                     builder.addAction(action(ctx, token, "Cancel"))
                 }
@@ -158,8 +173,9 @@ object VaultNotices {
             if (ongoing) {
                 if (!queue && running[id] != token) manager.cancel(id + 100)
                 if (!queue) running[id] = token
-                if (id == IMPORT && prefs.getBoolean("background", false)) {
-                    val start = foreground == null
+                if (restoring || (id == IMPORT && prefs.getBoolean("background", false))) {
+                    val start = foreground == null || foregroundId != id
+                    foregroundId = id
                     foreground = note
                     if (start) {
                         runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, TransferService::class.java)) }
@@ -167,7 +183,7 @@ object VaultNotices {
                     }
                 }
             }
-            manager.notify(if (ongoing) id else id + 100, note)
+            if (alerts || (restoring && ctx.allowed())) manager.notify(if (ongoing) id else id + 100, note)
         }
     }
 
@@ -183,13 +199,13 @@ class TransferCommand : BroadcastReceiver() {
     }
 }
 
-// Keeps the existing Flutter transfer process eligible while the vault is unlocked.
+// Keep user-initiated transfers running while Android backgrounds the UI.
 // No paths or credentials are sent to the service. Never restart after process death.
 class TransferService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val note = VaultNotices.foreground
-        if (note == null || runCatching { startForeground(IMPORT, note) }.isFailure) stopSelf()
+        if (note == null || runCatching { startForeground(VaultNotices.foregroundId, note) }.isFailure) stopSelf()
         return START_NOT_STICKY
     }
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -322,10 +338,14 @@ class NoticeBridge(private val activity: MainActivity) {
                     if (kind == "backup" && state == "done") VaultNotices.backedUp(activity)
                     VaultNotices.show(activity, kind, call.argument<String>("token") ?: "", state,
                         call.argument<Int>("done") ?: 0, call.argument<Int>("total") ?: 0,
-                        call.argument<Boolean>("controls") == true)
+                        call.argument<Boolean>("controls") == true,
+                        call.argument<Boolean>("drive") == true, call.argument<Boolean>("locked") == true)
                     result.success(null)
                 }
-                "lock" -> { VaultNotices.clear(activity); result.success(null) }
+                "lock" -> {
+                    VaultNotices.clear(activity, keepDrive = call.argument<Boolean>("keepDrive") == true)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }

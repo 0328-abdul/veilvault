@@ -97,7 +97,7 @@ class _NotificationSettingsState extends State<NotificationSettings> {
                 onTap: () => VaultNotifications.call('settings')),
               const Divider(),
               toggle('transfers', 'Imports and exports', 'Progress and completion alerts.'),
-              toggle('background', 'Keep transfers running', 'Help imports and exports continue while minimized. Auto-lock still interrupts transfers.',
+              toggle('background', 'Keep transfers running', 'Auto-lock still stops imports and exports. Confirmed Drive restores continue regardless of this setting.',
                   available: options['transfers'] == true),
               toggle('backups', 'Backups and restores', 'Include queued uploads, retries and failures.'),
               toggle('security', 'Security alerts', 'Password change progress and results.'),

@@ -653,6 +653,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
           password: widget.password,
           driveService: widget.driveService,
           onProgress: (processed, total, statusText) {
+            if (!mounted) return;
             progressNotifier.value = {
               'processed': processed,
               'total': total,
@@ -660,6 +661,7 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
             };
           },
         );
+        if (!mounted) return;
         await _loadCloudBackups();
         _update(() => _statusMessage = 'Backup verified and merged. Existing local entries were kept.');
       } catch (e) {
@@ -684,14 +686,17 @@ class CloudSyncScreenState extends State<CloudSyncScreen> {
       }
       _update(() => _isLoading = true);
       try {
+        final service = widget.vaultService;
+        final password = widget.password;
+        final drive = widget.driveService;
+        final files = _cloudFiles.where((f) => f.name != null && _selectedIds.contains(f.id)).toList();
         var count = 0;
-        for (final file in _cloudFiles.where((f) => _selectedIds.contains(f.id))) {
-          if (!mounted) return;
-          await widget.vaultService.restoreEncryptedBackup(password: widget.password,
-              driveFileId: file.id!, fileName: file.name!, driveService: widget.driveService);
+        await service.backups.recoverDriveFiles(files, (file) async {
+          await service.restoreEncryptedBackup(password: password,
+              driveFileId: file.id!, fileName: file.name!, driveService: drive);
           count++;
-          _update(() => _statusMessage = 'Recovered $count of ${names.length} files');
-        }
+          _update(() => _statusMessage = 'Recovered $count of ${files.length} files');
+        });
       } catch (error) {
         _update(() => _statusMessage = friendly(error));
       } finally {

@@ -21,7 +21,7 @@ Open **Settings → Notifications** in the primary vault. Android alerts are opt
 
 Progress is silent. Hide details is on by default. Turn it off to see operation names and counts. File names, previews and vault names are excluded. Pause and cancel take effect at safe transfer boundaries. Tapping an alert while idle in the primary vault returns to unlock. Opening a running transfer keeps its current authenticated session and follows the normal lock policy.
 
-**Keep transfers running** enables an Android data sync foreground service for library imports and exports. The service cannot override auto-lock or restart a killed transfer. The encrypted backup queue runs separately through WorkManager. Reminder intervals are approximate and use a snapshot of the last unlocked vault state.
+**Keep transfers running** enables an Android data sync foreground service for library imports and exports. Auto-lock still interrupts imports and exports. The encrypted backup queue runs separately through WorkManager. Reminder intervals are approximate and use a snapshot of the last unlocked vault state.
 
 ## Import and restore safety
 
@@ -38,6 +38,8 @@ Select files → All matches includes remaining pages in the current search or f
 ## Backup and recovery
 
 Open Cloud Backups, connect Google Drive and select Back up now. The app checks transferred files and records a versioned encrypted index after the files finish uploading. Daily backup is optional, scoped to the selected account, and runs while unlocked in the foreground. It may use mobile data. Restore files lets you choose a snapshot and search original filenames or folder paths. Clear all before selecting a subset. Use Check vault integrity in Backups to authenticate active files locally and select a backup for repair. It merges records with local data. You need the password used when that backup was created.
+
+Once you confirm a Google Drive restore, you can minimize the app. Android runs a data sync service with a private notification even when optional alerts are off. Auto-lock still protects the vault. Unlock to see progress or cancel. If Android kills the app or you force-stop it, reopen the app and retry the restore.
 
 For an offline copy, use Save encrypted backup and choose a destination. The archive contains an encrypted index and encrypted files. Restore from file accepts an older backup password and re-encrypts recovered files for the current vault. An interrupted export can leave a partial archive. Keep at least one verified copy elsewhere.
 

@@ -36,7 +36,7 @@ During an unlocked session the backup path remembers up to 2,048 authenticated c
 
 ## Notification privacy
 
-Only the primary unlocked session can register interactive transfer controls. Android uses immutable explicit intents and a non-exported receiver. The queued backup worker may report its own status after lock. Live Flutter controls are cleared on lock. The data sync service receives no vault credentials, URIs or file paths.
+Only the primary unlocked session can register interactive transfer controls. Android uses immutable explicit intents and a non-exported receiver. The queued backup worker may report its own status after lock. Live Flutter controls are cleared on lock. A confirmed primary Google Drive restore continues through auto-lock. The running operation retains the credentials and keys it needs in memory until it finishes or is cancelled. Its notification hides details and controls while locked. Unlock the primary vault to regain control. The data sync service receives no vault credentials, URIs or file paths.
 
 System alerts request secret lock-screen visibility. Android and notification listeners can still observe the app identity, timing, progress and any details the user enables. App-private preferences store alert options, the last recorded backup time and, for enabled reminders, coarse flags for outstanding work and a recycle-bin deadline. Reminder workers do not open the vault database.
 

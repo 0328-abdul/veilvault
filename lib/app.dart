@@ -11,11 +11,45 @@ import 'package:sodium/sodium_sumo.dart';
 import 'features/auth/auth_service.dart';
 import 'features/auth/auth_ui.dart';
 import 'features/cloud_sync/drive_service.dart';
+import 'features/cloud_sync/backup_controller.dart';
 import 'features/cryptography/file_encryptor.dart';
 import 'features/navigation/main_navigation_screen.dart';
 import 'features/settings/security_settings_service.dart';
 import 'features/vault/vault_repository.dart';
 import 'features/vault/vault_service.dart';
+
+// Keep other vault mutations unavailable until the detached merge finishes.
+class _RestoreInProgress extends StatelessWidget {
+  const _RestoreInProgress(this.controller);
+  final BackupController controller;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Restoring from Drive')),
+    body: Center(child: Padding(padding: const EdgeInsets.all(24),
+      child: ValueListenableBuilder(
+        valueListenable: controller.driveProgress,
+        builder: (_, progress, _) {
+          final (done, total) = progress ?? (0, 0);
+          return Column(mainAxisSize: MainAxisSize.min, children: [
+            LinearProgressIndicator(value: total == 0 ? null : done / total),
+            const SizedBox(height: 12),
+            Text(done == total ? 'Finishing restore…' : '$done of $total files verified'),
+            ValueListenableBuilder(
+              valueListenable: controller.controls,
+              builder: (_, _, _) => Wrap(children: [
+                TextButton(onPressed: controller.stopped ? null : controller.togglePause,
+                    child: Text(controller.paused ? 'Resume' : 'Pause after file')),
+                TextButton(onPressed: controller.stopped ? null : controller.cancel,
+                    child: Text(controller.stopped ? 'Stopping…' : 'Cancel')),
+              ]),
+            ),
+          ]);
+        },
+      ),
+    )),
+  );
+}
 
 class VeilVaultApp extends StatefulWidget {
   const VeilVaultApp({super.key});
@@ -32,6 +66,15 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   String? _masterPassword;
   AuthService? _activeAuth;
   VaultService? _activeVault;
+  BackupController? _pendingRestore;
+
+  void _restoreChanged() {
+    final controller = _pendingRestore;
+    if (controller == null || controller.restoringDrive) return;
+    controller.driveProgress.removeListener(_restoreChanged);
+    _pendingRestore = null;
+    if (mounted && _activeAuth?.primary == true) setState(() {});
+  }
   final _localDrive = DriveService();
   int _startTab = 0;
   void _preferencesChanged() { if (mounted) setState(() {}); }
@@ -83,6 +126,7 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
   void dispose() {
     _lockTimer?.cancel();
     VaultNotifications.lock();
+    _pendingRestore?.driveProgress.removeListener(_restoreChanged);
     preferences.removeListener(_preferencesChanged);
     _intentSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -102,17 +146,17 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     if (_masterPassword == null || settings == null || !settings.autoLock) return;
     if (state == AppLifecycleState.resumed) {
       _lockTimer?.cancel();
-      if (_deadline != null && !DateTime.now().isBefore(_deadline!)) _lockVault();
+      if (_deadline != null && !DateTime.now().isBefore(_deadline!)) _autoLock();
       _deadline = null;
     } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
       if (_deadline != null) return;
       final seconds = settings.takeBackgroundDelay();
       if (seconds == 0) {
-        _lockVault();
+        _autoLock();
       } else {
         final delay = Duration(seconds: seconds);
         _deadline = DateTime.now().add(delay);
-        _lockTimer = Timer(delay, _lockVault);
+        _lockTimer = Timer(delay, _autoLock);
       }
     }
   }
@@ -182,17 +226,25 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
     });
   }
 
-  void _lockVault() {
+  void _autoLock() => _lockVault(automatic: true);
+
+  void _lockVault({bool automatic = false}) {
     _lockTimer?.cancel();
     _deadline = null;
     if (!mounted || _masterPassword == null) return;
-    VaultNotifications.lock();
+    final controller = _activeVault?.backups;
+    if (automatic && _activeAuth?.primary == true && controller != null &&
+        controller.restoringDrive && _pendingRestore == null) {
+      _pendingRestore = controller;
+      controller.driveProgress.addListener(_restoreChanged);
+    }
+    VaultNotifications.lock(keepDrive: _pendingRestore != null);
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     setState(() {
       _masterPassword = null;
       _securitySettingsService?.isIntentionalBackground = false;
-      _activeVault?.backups.cancel();
+      if (controller != _pendingRestore) controller?.cancel();
       _activeVault?.backups.cipher.endSession();
       _activeVault = null;
       _activeAuth = null;
@@ -229,7 +281,9 @@ class _VeilVaultAppState extends State<VeilVaultApp> with WidgetsBindingObserver
                   autoPrompt: _firstUnlock,
                 onUnlocked: _onVaultUnlocked,
               )
-            : MainNavigationScreen(
+            : _activeAuth!.primary && _pendingRestore != null
+                ? _RestoreInProgress(_pendingRestore!)
+                : MainNavigationScreen(
                 vaultService: _activeVault!,
                 driveService: _activeAuth!.primary ? _driveService! : _localDrive,
                 startTab: _startTab,

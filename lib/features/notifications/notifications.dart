@@ -37,15 +37,21 @@ class VaultNotifications {
         _active[args['token']]?.command?.call(args['action'] as String);
       }
     });
+    for (final notice in _active.values) {
+      if (notice._drive) notice._send(notice._paused ? 'paused' : 'active');
+    }
     unawaited(reminders(repo));
   }
 
-  static void lock() {
+  static void lock({bool keepDrive = false}) {
     _owner = null;
-    _active.clear();
+    _active.removeWhere((_, notice) => !keepDrive || !notice._drive);
     if (!Platform.isAndroid) return;
     _channel.setMethodCallHandler(null);
-    unawaited(call('lock'));
+    unawaited(call('lock', {'keepDrive': keepDrive}));
+    for (final notice in _active.values) {
+      notice._send(notice._paused ? 'paused' : 'active');
+    }
   }
 
   static TransferNotice? start(VaultRepository repo, String kind, {void Function(String)? command}) {
@@ -105,6 +111,12 @@ class TransferNotice {
   final _clock = Stopwatch()..start();
   int _done = 0, _total = 0;
   bool _paused = false;
+  bool _drive = false;
+
+  void beginDriveRestore(int total) {
+    _drive = true;
+    update(0, total, force: true);
+  }
 
   void pause(bool paused) {
     _paused = paused;
@@ -124,7 +136,8 @@ class TransferNotice {
   void _send(String state) {
     unawaited(VaultNotifications.call('show', {
       'kind': kind, 'token': token, 'state': state, 'done': _done,
-      'total': _total, 'controls': command != null,
+      'total': _total, 'controls': command != null && VaultNotifications._owner != null,
+      'drive': _drive, 'locked': VaultNotifications._owner == null,
     }));
   }
 

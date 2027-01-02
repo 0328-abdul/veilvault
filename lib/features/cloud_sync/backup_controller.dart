@@ -228,6 +228,32 @@ class BackupController {
   bool get stopped => _cancelled;
 
   TransferNotice? _notice;
+  // A Drive restore may outlive its screen only after the merge is approved.
+  final driveProgress = ValueNotifier<(int, int)?>(null);
+  bool get restoringDrive => driveProgress.value != null;
+
+  void _beginDriveRestore(int total) {
+    if (repo.database.space.isNotEmpty) return;
+    driveProgress.value = (0, total);
+    _notice?.beginDriveRestore(total);
+  }
+
+  Future<void> recoverDriveFiles(List<drive.File> files,
+      Future<void> Function(drive.File) recover) =>
+      _run('Restore', (_) async {
+        var done = 0;
+        for (final file in files) {
+          if (paused) await _resume!.future;
+          if (_cancelled) throw StateError('Restore cancelled');
+          await recover(file);
+          _restored(++done, files.length);
+        }
+      }, recoveryCount: files.length);
+
+  void _restored(int count, int total) {
+    if (restoringDrive) driveProgress.value = (count, total);
+    _notice?.update(count, total);
+  }
   final controls = ValueNotifier<int>(0);
 
   void _command(String action) {
@@ -282,7 +308,8 @@ class BackupController {
        row['value'] as String)];
   }
 
-  Future<void> _run(String operation, Future<void> Function(Directory) work) async {
+  Future<void> _run(String operation, Future<void> Function(Directory) work,
+      {int? recoveryCount}) async {
     if (_busy) throw StateError('Backup or restore already in progress');
     _busy = true;
     var status = 'Interrupted';
@@ -300,6 +327,7 @@ class BackupController {
       controls.value++;
     }
     try {
+      if (recoveryCount != null) _beginDriveRestore(recoveryCount);
       final dir = await Directory(await repo.tempDecryptedDirectoryPath).createTemp('sync-');
       try {
         await work(dir);
@@ -310,6 +338,7 @@ class BackupController {
     } finally {
       _notice?.finish(success: status == 'Finished', cancelled: _cancelled);
       _notice = null;
+      driveProgress.value = null;
       await recordActivity(operation, _cancelled ? 'Cancelled' : status);
       if (paused) togglePause();
       _busy = false;
@@ -626,6 +655,7 @@ class BackupController {
       throw StateError('Restore cancelled');
     }
     if (_cancelled) throw StateError('Restore cancelled');
+    if (driveService is DriveService) _beginDriveRestore(index.files.length);
     final recovered = <VaultFile>[];
     final aliases = <String, String>{};
     int done = 0;
@@ -663,7 +693,7 @@ class BackupController {
         }
         if (valid && alias != null) {
           done++;
-          _notice?.update(done, index.files.length);
+          _restored(done, index.files.length);
           onProgress?.call(done, index.files.length, 'Already restored $done of ${index.files.length}');
           return;
         }
@@ -723,7 +753,7 @@ class BackupController {
           }
         }
         done++;
-        _notice?.update(done, index.files.length);
+        _restored(done, index.files.length);
         onProgress?.call(done, index.files.length, 'Verified $done of ${index.files.length}');
       });
       if (paused) await _resume!.future;
